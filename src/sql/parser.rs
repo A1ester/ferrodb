@@ -14,9 +14,16 @@ pub(super) enum Expr<C> {
     Or(Vec<Self>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectMode {
+    Query,
+    Explain,
+    Analyze,
+}
+
 #[derive(Debug)]
 pub(super) struct Select {
-    pub explain: bool,
+    pub mode: SelectMode,
     pub table: String,
     pub columns: Vec<String>,
     pub filter: Option<Expr<String>>,
@@ -26,6 +33,10 @@ pub(super) struct Select {
 
 #[derive(Debug)]
 pub(super) enum Statement {
+    Begin,
+    Commit,
+    Rollback,
+    Checkpoint,
     Show,
     Describe(String),
     Create(String, Vec<Column>),
@@ -38,7 +49,14 @@ pub(super) enum Statement {
 
 impl Statement {
     pub fn writes(&self) -> bool {
-        !matches!(self, Self::Show | Self::Describe(_) | Self::Select(_))
+        matches!(
+            self,
+            Self::Create(..)
+                | Self::Drop(_)
+                | Self::Insert(..)
+                | Self::Update(..)
+                | Self::Delete(..)
+        )
     }
 }
 
@@ -150,6 +168,13 @@ impl Parser {
 
     fn statement(&mut self) -> Result<Statement> {
         match self.ident()?.to_ascii_uppercase().as_str() {
+            "BEGIN" => {
+                self.keyword("TRANSACTION");
+                Ok(Statement::Begin)
+            }
+            "COMMIT" => Ok(Statement::Commit),
+            "ROLLBACK" => Ok(Statement::Rollback),
+            "CHECKPOINT" => Ok(Statement::Checkpoint),
             "SHOW" => {
                 self.expect("TABLES")?;
                 Ok(Statement::Show)
@@ -179,10 +204,15 @@ impl Parser {
                 })?;
                 Ok(Statement::Insert(table, rows))
             }
-            "SELECT" => self.select(false),
+            "SELECT" => self.select(SelectMode::Query),
             "EXPLAIN" => {
+                let mode = if self.keyword("ANALYZE") {
+                    SelectMode::Analyze
+                } else {
+                    SelectMode::Explain
+                };
                 self.expect("SELECT")?;
-                self.select(true)
+                self.select(mode)
             }
             "UPDATE" => {
                 let table = self.ident()?;
@@ -202,7 +232,7 @@ impl Parser {
         }
     }
 
-    fn select(&mut self, explain: bool) -> Result<Statement> {
+    fn select(&mut self, mode: SelectMode) -> Result<Statement> {
         let columns = if self.consume(&Token::Star) {
             Vec::new()
         } else {
@@ -231,7 +261,7 @@ impl Parser {
             None
         };
         Ok(Statement::Select(Select {
-            explain,
+            mode,
             table,
             columns,
             filter,

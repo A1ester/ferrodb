@@ -53,6 +53,7 @@
           <button id="sidebar" class="icon-button" aria-label="Toggle schema explorer" title="Toggle schema explorer"><i data-icon="sidebar"></i></button>
           <div id="documents" class="row"></div>
           <button id="new" class="icon-button" title="New SQL tab" aria-label="New SQL tab"><i data-icon="plus"></i></button>
+          <button id="tx-indicator" title="Open Transactions / WAL"><i data-icon="log"></i><span>Transactions</span></button>
           <button id="history-toggle" aria-expanded="false" aria-controls="history"><i data-icon="history"></i>History<i data-icon="down"></i></button>
         </div>
         <div id="history" hidden>
@@ -64,6 +65,7 @@
           <button data-sql="select">SELECT</button><button data-sql="insert">INSERT</button>
           <button data-sql="create">CREATE TABLE</button><button data-sql="describe">DESCRIBE</button>
           <button data-sql="show">SHOW TABLES</button>
+          <button id="analyze" title="Execute the selected SELECT with operator timings (Ctrl+Alt+Enter)">EXPLAIN ANALYZE</button>
           <span id="position" class="muted">Ln 1, Col 1</span>
         </div>
         <div class="source">
@@ -82,6 +84,8 @@
           <button role="tab" data-tab="plan" aria-selected="false"><i data-icon="flow"></i>Execution Plan</button>
           <button role="tab" data-tab="tree" aria-selected="false"><i data-icon="tree"></i>B+Tree Inspector</button>
           <button role="tab" data-tab="buffer" aria-selected="false"><i data-icon="memory"></i>Buffer Pool</button>
+          <button role="tab" data-tab="page" aria-selected="false"><i data-icon="page"></i>Page Inspector</button>
+          <button role="tab" data-tab="wal" aria-selected="false"><i data-icon="log"></i>Transactions / WAL</button>
           <button role="tab" data-tab="benchmark" aria-selected="false"><i data-icon="gauge"></i>Benchmark</button>
         </div>
         <div id="grid" class="view">
@@ -102,7 +106,10 @@
           <div class="tools">
             <select id="table-select" aria-label="Inspect table"></select>
             <span id="tree-info" class="muted"></span>
-            <span class="push"></span>
+            <form id="locate" class="search">
+              <i data-icon="search"></i><input id="locate-key" type="search" placeholder="Key or page (P12)" aria-label="Locate key or page" required>
+              <button class="icon-button" title="Locate in tree" aria-label="Locate in tree"><i data-icon="arrow"></i></button>
+            </form>
             <button class="icon-button" id="tree-refresh" title="Refresh tree" aria-label="Refresh tree"><i data-icon="refresh"></i></button>
             <span class="separator"></span>
             <button class="icon-button" id="zoom-out" title="Zoom out" aria-label="Zoom out"><i data-icon="minus"></i></button>
@@ -112,18 +119,55 @@
           </div>
           <div id="canvas">
             <svg id="graph" aria-label="B+ tree topology" role="img">
-              <defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8Z"/></marker></defs>
+              <defs>
+                <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8Z"/></marker>
+                <marker id="hit-tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L8 4 L0 8Z"/></marker>
+              </defs>
               <g id="topology"></g>
             </svg>
             <div id="tree-empty"></div>
           </div>
-          <div class="legend"><span class="branch">Internal page</span><span class="leaf">Leaf page</span><span class="links">Next leaf</span><span class="push"></span><span class="muted">Drag to pan · Scroll to zoom</span></div>
+          <div class="legend"><span class="branch">Internal page</span><span class="leaf">Leaf page</span><span class="links">Next leaf</span><span class="visited" id="visit-count" hidden></span><span class="push"></span><span class="muted">Click to inspect · Drag to pan · Scroll to zoom</span></div>
         </div>
         <div id="buffer" class="view scroll" hidden>
           <div class="tools"><strong>Buffer Pool Monitor</strong><span class="muted" id="pool-label"></span><span class="push"></span><button id="flush" title="Flush dirty pages to disk"><i data-icon="save"></i>Checkpoint</button></div>
           <div id="counters" class="metrics"></div>
           <div id="frames"></div>
-          <div class="legend"><span class="clean">Clean</span><span class="dirty">Dirty</span><span class="free">Free</span><span class="push"></span><span id="frame-info">Select a frame for details</span></div>
+          <div class="legend"><span class="clean">Clean</span><span class="dirty">Dirty</span><span class="free">Free</span><span class="push"></span><span id="frame-info">Click a page to inspect its bytes</span></div>
+        </div>
+        <div id="page" class="view" hidden>
+          <form class="tools" id="page-form">
+            <label for="page-id">Page ID</label>
+            <input id="page-id" type="number" min="0" max="4294967295" step="1" value="0" required>
+            <button id="page-go">Inspect</button>
+            <button class="icon-button" type="button" id="page-prev" title="Previous page ID" aria-label="Previous page ID"><i data-icon="left"></i></button>
+            <button class="icon-button" type="button" id="page-next" title="Next page ID" aria-label="Next page ID"><i data-icon="right"></i></button>
+            <span class="separator"></span>
+            <strong id="page-kind"></strong>
+            <span id="page-state" class="badge"></span>
+            <span class="push"></span>
+            <span class="muted">4 KiB · Cache bypass</span>
+            <button id="page-refresh" type="button" class="icon-button" aria-label="Refresh page" title="Refresh page"><i data-icon="refresh"></i></button>
+          </form>
+          <div class="scroll" id="page-body"></div>
+        </div>
+        <div id="wal" class="view" hidden>
+          <div class="tools">
+            <span id="tx-state" class="badge">Connecting</span>
+            <span id="tx-id"></span>
+            <span class="push"></span>
+            <button data-tx="begin" disabled><i data-icon="run"></i>Begin</button>
+            <button data-tx="commit" disabled><i data-icon="check"></i>Commit</button>
+            <button data-tx="rollback" disabled><i data-icon="undo"></i>Rollback</button>
+            <span class="separator"></span>
+            <button data-tx="checkpoint" disabled><i data-icon="save"></i>Checkpoint</button>
+            <button class="icon-button" id="wal-refresh" title="Refresh transaction status" aria-label="Refresh transaction status"><i data-icon="refresh"></i></button>
+          </div>
+          <div class="scroll">
+            <div id="wal-summary"></div>
+            <div class="row log-label"><span class="caps">Recent WAL events</span><span class="push"></span><span class="muted" id="db-uuid"></span></div>
+            <div id="wal-log"></div>
+          </div>
         </div>
         <div id="benchmark" class="view scroll" hidden>
           <div class="tools">

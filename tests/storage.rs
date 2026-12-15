@@ -83,25 +83,26 @@ fn restore_before_images_after_evictions_and_free_list_changes() -> Result<()> {
 }
 
 #[test]
-fn replay_published_snapshot_including_evicted_pages() -> Result<()> {
+fn replay_incremental_commits_including_evicted_pages() -> Result<()> {
     let dir = tempdir()?;
     let file = dir.path().join("source.db");
     let snapshot = dir.path().join("snapshot.db");
     let mut p = BufferPool::open(&file, 2)?;
+    fs::write(&snapshot, p.peek(PageId(0))?)?;
     p.save_catalog(&vec![7; PAGE_SIZE * 4])?;
     p.persist()?;
     let a = p.allocate()?;
     p.write(a, [3; PAGE_SIZE])?;
     p.persist()?;
-    drop(BufferPool::open(&snapshot, 1)?);
+
     fs::copy(
-        file.with_extension("db.journal"),
-        snapshot.with_extension("db.journal"),
+        file.with_extension("db.wal"),
+        snapshot.with_extension("db.wal"),
     )?;
     let mut recovered = BufferPool::open(&snapshot, 1)?;
     assert_eq!(recovered.load_catalog()?, vec![7; PAGE_SIZE * 4]);
     assert_eq!(recovered.read(a)?, [3; PAGE_SIZE]);
-    assert!(!snapshot.with_extension("db.journal").exists());
+    assert_eq!(fs::metadata(snapshot.with_extension("db.wal"))?.len(), 0);
     Ok(())
 }
 
@@ -132,15 +133,14 @@ fn invalid_tail_record_leaves_main_image_untouched() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("base.db");
     let snapshot = dir.path().join("broken.db");
-    drop(BufferPool::open(&snapshot, 1)?);
-    let initial = fs::read(&snapshot)?;
     let mut p = BufferPool::open(&path, 2)?;
+    let initial = p.peek(PageId(0))?.to_vec();
+    fs::write(&snapshot, &initial)?;
     p.save_catalog(&[2; PAGE_SIZE])?;
     p.persist()?;
-    let mut log = fs::read(path.with_extension("db.journal"))?;
-    let last = log.len() - PAGE_SIZE - 4;
-    log[last..last + 4].fill(0);
-    fs::write(snapshot.with_extension("db.journal"), log)?;
+    let mut log = fs::read(path.with_extension("db.wal"))?;
+    *log.last_mut().unwrap() ^= 1;
+    fs::write(snapshot.with_extension("db.wal"), log)?;
     assert!(BufferPool::open(&snapshot, 1).is_err());
     assert_eq!(fs::read(&snapshot)?, initial);
     Ok(())

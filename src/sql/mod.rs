@@ -1,8 +1,8 @@
 //! A typed SQL front end over a page-backed primary-key index per table.
 //!
-//! Each write is atomic. Parsing a batch checks the full syntax before the
-//! first statement runs. Runtime failures leave earlier statements committed.
-//! Use Database::checkpoint to make pending changes durable.
+//! Scripts parse before executing. Each write outside BEGIN commits on its
+//! own. Any SQL error aborts the active transaction, leaving prior commits
+//! intact. A checkpoint transfers durable changes to the main file.
 
 mod catalog;
 mod executor;
@@ -22,10 +22,25 @@ use crate::storage::BufferPool;
 use catalog::{encode, Catalog};
 use parser::Statement;
 
-/// One statement's output. Page reads count physical reads, so a cached
-/// lookup can legitimately report zero. Scanned rows include filtered rows.
+/// A node's measured time and logical page visits include its descendants.
+/// The three runtime fields are absent (JSON null) for a dry EXPLAIN.
+#[derive(Debug, Serialize)]
+pub struct Operator {
+    pub name: String,
+    pub estimated_rows: usize,
+    pub actual_rows: Option<usize>,
+    pub pages: Option<u64>,
+    pub elapsed_us: Option<f64>,
+    pub children: Vec<Operator>,
+}
+
+/// One statement's output. Page reads count engine reads on cache misses,
+/// while visited_pages identifies the pages reached even on cache hits.
 #[derive(Debug, Default, Serialize)]
 pub struct QueryResult {
+    pub kind: String,
+    pub operator: Option<Operator>,
+    pub visited_pages: Vec<u32>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub affected: usize,
@@ -41,6 +56,7 @@ pub struct QueryResult {
 impl QueryResult {
     fn new(plan: &str, table: Option<&str>) -> Self {
         Self {
+            kind: "command".into(),
             plan: plan.to_owned(),
             table: table.map(str::to_owned),
             ..Self::default()
@@ -51,6 +67,8 @@ impl QueryResult {
 pub struct Database {
     pub pool: BufferPool,
     catalog: Catalog,
+    transaction_catalog: Option<Catalog>,
+    catalog_dirty: bool,
     order: usize,
 }
 
@@ -66,6 +84,8 @@ impl Database {
         Ok(Self {
             pool,
             catalog,
+            transaction_catalog: None,
+            catalog_dirty: false,
             order,
         })
     }
@@ -75,7 +95,7 @@ impl Database {
             self.catalog
                 .0
                 .values()
-                .map(|table| json!({"name":table.name,"rows":table.rows,"columns":table.columns}))
+                .map(|table| json!({"name":table.name,"rows":table.rows,"order":table.order,"columns":table.columns}))
                 .collect(),
         )
     }
@@ -85,37 +105,83 @@ impl Database {
         BPlusTree::open(t.root, t.order).inspect(&mut self.pool)
     }
 
+    ///Suggest a key for an INSERT template without moving any cache frames.
+    pub fn next_key(&mut self, table: &str) -> Result<i64> {
+        let t = self.catalog.get(table)?;
+        BPlusTree::open(t.root, t.order)
+            .max_key(&mut self.pool)?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                anyhow::anyhow!("maximum INT key reached, choose an unused key manually")
+            })
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.transaction_catalog.is_some()
+    }
+
     pub fn checkpoint(&mut self) -> Result<()> {
+        ensure!(
+            !self.in_transaction(),
+            "cannot checkpoint inside a transaction"
+        );
         self.pool.checkpoint()
     }
 
     /// Parse and execute exactly one statement, with an optional semicolon.
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult> {
         let start = Instant::now();
-        let mut parsed = parser::parse(sql)?;
-        ensure!(
-            parsed.len() == 1,
-            "expected one statement; use execute_batch for a script"
-        );
-        self.run(parsed.remove(0), start)
+        self.guarded(|db| {
+            let mut parsed = parser::parse(sql)?;
+            ensure!(
+                parsed.len() == 1,
+                "expected one statement; use execute_batch for a script"
+            );
+            db.run(parsed.remove(0), start)
+        })
     }
 
     /// Execute a semicolon-delimited script. Per-statement times exclude the
     /// shared parse pass.
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
-        parser::parse(sql)?
-            .into_iter()
-            .map(|statement| self.run(statement, Instant::now()))
-            .collect()
+        self.guarded(|db| {
+            parser::parse(sql)?
+                .into_iter()
+                .map(|statement| db.run(statement, Instant::now()))
+                .collect()
+        })
+    }
+
+    //Handle parser, binder, executor and pre-commit failures through the same
+    //abort path. A faulted pool must never be asked to publish or undo again.
+    fn guarded<T>(&mut self, execute: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = execute(self);
+        if let Err(error) = &result {
+            if let Some(previous) = self.transaction_catalog.take() {
+                self.catalog = previous;
+                self.catalog_dirty = false;
+                if self.pool.in_transaction() && !self.pool.is_faulted() {
+                    if let Err(rollback) = self.pool.rollback() {
+                        anyhow::bail!("{error}; rollback failed: {rollback}");
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn run(&mut self, statement: Statement, start: Instant) -> Result<QueryResult> {
+        ensure!(
+            !self.pool.is_faulted(),
+            "database is faulted, reopen it to recover"
+        );
         let before = self.pool.disk_reads();
-        let mut result = if statement.writes() {
-            self.write(statement)?
-        } else {
-            self.evaluate(statement)?
-        };
+        self.pool.start_trace();
+        let outcome = self.dispatch(statement);
+        let visited_pages = self.pool.finish_trace();
+        let mut result = outcome?;
+        result.visited_pages = visited_pages;
         result.page_reads = self.pool.disk_reads().saturating_sub(before);
         let elapsed = start.elapsed();
         result.elapsed_us = elapsed.as_micros() as u64;
@@ -123,20 +189,45 @@ impl Database {
         Ok(result)
     }
 
-    fn write(&mut self, statement: Statement) -> Result<QueryResult> {
-        let previous = self.catalog.clone();
-        self.pool.begin()?;
-        let result = self.evaluate(statement).and_then(|result| {
-            self.pool.save_catalog(&encode(&self.catalog)?)?;
-            self.pool.commit()?;
-            Ok(result)
-        });
-        if let Err(error) = &result {
-            self.catalog = previous;
-            if let Err(rollback) = self.pool.rollback() {
-                anyhow::bail!("{error}; rollback failed: {rollback}");
-            }
+    fn dispatch(&mut self, statement: Statement) -> Result<QueryResult> {
+        let writing = statement.writes();
+        let implicit = writing && !self.in_transaction();
+        if implicit {
+            self.begin()?;
         }
-        result
+        let result = self.evaluate(statement)?;
+        self.catalog_dirty |= writing;
+        if implicit {
+            self.commit()?;
+        }
+        Ok(result)
+    }
+
+    fn begin(&mut self) -> Result<()> {
+        ensure!(!self.in_transaction(), "transaction already active");
+        self.pool.begin()?;
+        self.transaction_catalog = Some(self.catalog.clone());
+        self.catalog_dirty = false;
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        ensure!(self.in_transaction(), "no active transaction");
+        if self.catalog_dirty {
+            self.pool.save_catalog(&encode(&self.catalog)?)?;
+        }
+        self.pool.commit()?;
+        self.transaction_catalog = None;
+        self.catalog_dirty = false;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        self.catalog = self
+            .transaction_catalog
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no active transaction"))?;
+        self.catalog_dirty = false;
+        self.pool.rollback()
     }
 }

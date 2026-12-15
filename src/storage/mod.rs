@@ -1,11 +1,12 @@
 //! Fixed-size pages, LRU replacement and recoverable write-back.
 mod catalog;
 mod pager;
+mod wal;
 pub use pager::{Header, Pager};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -48,10 +49,27 @@ pub struct PoolStats {
     pub frames: Vec<FrameInfo>,
 }
 
+//Prior versions live in the committed WAL index or the checkpoint file.
+//Undo only needs to discard private images and restore the old header.
 struct Undo {
     header: Header,
-    original: HashMap<PageId, Box<Page>>,
+    tx_id: u64,
 }
+
+#[derive(Default)]
+struct Trace {
+    seen: HashSet<PageId>,
+    order: Vec<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    Faulted,
+}
+
+const WAL_LIMIT: u64 = 8 * 1024 * 1024;
+const DIRTY_LIMIT: usize = 1024;
 
 //Evicted dirty frames go to a private scratch file, never to the committed image.
 #[derive(Default)]
@@ -91,8 +109,12 @@ pub struct BufferPool {
     counters: PoolStats,
     undo: Option<Undo>,
     spill: Spill,
-    changed: bool,
-    published: bool,
+    changed: HashSet<PageId>,
+    health: Health,
+    reason: Option<String>,
+    trace: Option<Trace>,
+    wal_limit: u64,
+    dirty_limit: usize,
 }
 
 impl BufferPool {
@@ -109,8 +131,12 @@ impl BufferPool {
             counters: PoolStats::default(),
             undo: None,
             spill: Spill::default(),
-            changed: false,
-            published: false,
+            changed: HashSet::new(),
+            health: Health::Healthy,
+            reason: None,
+            trace: None,
+            wal_limit: WAL_LIMIT,
+            dirty_limit: DIRTY_LIMIT,
         })
     }
 
@@ -154,7 +180,13 @@ impl BufferPool {
     }
 
     fn slot(&mut self, id: PageId, blank: bool) -> Result<usize> {
+        self.healthy()?;
         self.validate(id)?;
+        if let Some(trace) = &mut self.trace {
+            if trace.seen.insert(id) {
+                trace.order.push(id.0);
+            }
+        }
         self.tick += 1;
         if let Some(&i) = self.index.get(&id) {
             self.counters.hits += 1;
@@ -186,7 +218,7 @@ impl BufferPool {
             }
         };
         if let Some(f) = &self.frames[i] {
-            if f.dirty {
+            if f.dirty && self.changed.contains(&f.id) {
                 self.spill.write(self.pager.directory(), f.id, &f.data)?;
                 self.counters.disk_writes += 1;
             }
@@ -196,7 +228,7 @@ impl BufferPool {
         self.frames[i] = Some(Frame {
             id,
             data: Box::new(data),
-            dirty: spilled,
+            dirty: spilled || self.pager.wal.page_lsn(id).is_some(),
             used: self.tick,
         });
         self.index.insert(id, i);
@@ -209,26 +241,16 @@ impl BufferPool {
     }
 
     pub fn write(&mut self, id: PageId, page: Page) -> Result<()> {
-        let capture = self
-            .undo
-            .as_ref()
-            .is_some_and(|u| id.0 < u.header.pages && !u.original.contains_key(&id));
-        let i = self.slot(id, !capture)?;
+        let i = self.slot(id, true)?;
         let frame = self.frames[i].as_mut().unwrap();
-        if capture {
-            self.undo
-                .as_mut()
-                .unwrap()
-                .original
-                .insert(id, frame.data.clone());
-        }
         *frame.data = page;
         frame.dirty = true;
-        self.changed = true;
+        self.changed.insert(id);
         Ok(())
     }
 
     pub fn allocate(&mut self) -> Result<PageId> {
+        self.healthy()?;
         let h = self.pager.header;
         let id = if h.free.0 != 0 {
             let p = self.read(h.free)?;
@@ -262,78 +284,177 @@ impl BufferPool {
         Ok(())
     }
 
+    pub fn in_transaction(&self) -> bool {
+        self.undo.is_some()
+    }
+    pub fn is_faulted(&self) -> bool {
+        self.health == Health::Faulted
+    }
+    fn healthy(&self) -> Result<()> {
+        ensure!(
+            !self.is_faulted(),
+            "database faulted, reopen to recover: {}",
+            self.reason.as_deref().unwrap_or_default()
+        );
+        Ok(())
+    }
+    fn fence<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(ref e) = result {
+            self.health = Health::Faulted;
+            self.reason = Some(format!("{e:#}"));
+        }
+        result
+    }
+    pub fn start_trace(&mut self) {
+        self.trace = Some(Trace::default());
+    }
+    pub fn finish_trace(&mut self) -> Vec<u32> {
+        self.trace.take().map_or_else(Vec::new, |trace| trace.order)
+    }
+    pub fn page_visits(&self) -> u64 {
+        self.tick
+    }
+    pub fn page_lsn(&self, id: PageId) -> Option<u64> {
+        if id.0 == 0 {
+            Some(self.header().checkpoint_lsn)
+        } else {
+            self.pager.wal.page_lsn(id)
+        }
+    }
+    pub fn is_dirty(&self, id: PageId) -> bool {
+        if id.0 == 0 {
+            return !self.changed.is_empty() || self.pager.wal.dirty_pages() != 0;
+        }
+        self.changed.contains(&id) || self.pager.wal.page_lsn(id).is_some()
+    }
+
+    ///Read the current logical image without touching the LRU clock or counters.
+    pub fn peek(&mut self, id: PageId) -> Result<Page> {
+        self.healthy()?;
+        if id.0 == 0 {
+            return Ok(self.header().encode());
+        }
+        self.validate(id)?;
+        if let Some(&i) = self.index.get(&id) {
+            return Ok(*self.frames[i].as_ref().unwrap().data);
+        }
+        if self.spill.slots.contains_key(&id) {
+            return self.spill.read(id);
+        }
+        self.pager.read(id)
+    }
+    pub fn wal_status(&self) -> serde_json::Value {
+        let wal = &self.pager.wal;
+        let state = if self.is_faulted() {
+            "faulted"
+        } else if self.in_transaction() {
+            "active"
+        } else {
+            "idle"
+        };
+        let db_uuid = self.header().db_uuid.map(|b| format!("{b:02x}")).concat();
+        serde_json::json!({"state":state,"tx_id":self.undo.as_ref().map(|u|u.tx_id),
+            "lsn":wal.lsn,"checkpoint_lsn":self.header().checkpoint_lsn,
+            "wal_bytes":wal.bytes(),"events":wal.events,"db_uuid":db_uuid,"fault":self.reason,
+            "dirty_pages":wal.dirty_pages(),"wal_limit":self.wal_limit,"dirty_limit":self.dirty_limit})
+    }
+    pub fn set_checkpoint_limits(&mut self, bytes: u64, pages: usize) -> Result<()> {
+        ensure!(bytes > 0 && pages > 0, "checkpoint limits must be positive");
+        self.wal_limit = bytes;
+        self.dirty_limit = pages;
+        Ok(())
+    }
     pub fn begin(&mut self) -> Result<()> {
-        ensure!(self.undo.is_none(), "nested statements are unsupported");
+        self.healthy()?;
+        ensure!(
+            !self.in_transaction(),
+            "nested transactions are unsupported"
+        );
+        self.persist()?;
+        let start = self.pager.wal.begin();
+        let tx_id = self.fence(start)?;
         self.undo = Some(Undo {
             header: self.header(),
-            original: HashMap::new(),
+            tx_id,
         });
         Ok(())
     }
-
-    pub fn commit(&mut self) -> Result<()> {
-        ensure!(self.undo.take().is_some(), "no active statement");
+    fn publish(&mut self, tx_id: u64) -> Result<()> {
+        self.pager.wal.check_length()?;
+        let mut ids: Vec<_> = self.changed.iter().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            if !self.index.contains_key(&id) {
+                self.counters.disk_reads += 1;
+            }
+            let page = self.peek(id)?;
+            self.pager.wal.page(tx_id, id, &page)?;
+            self.counters.disk_writes += 1;
+        }
+        self.pager.wal.commit(tx_id, self.pager.header)?;
+        self.undo = None;
+        self.changed.clear();
+        self.spill = Spill::default();
         Ok(())
     }
-
+    pub fn commit(&mut self) -> Result<()> {
+        self.healthy()?;
+        let tx = self.undo.as_ref().context("no active transaction")?.tx_id;
+        let result = self.publish(tx);
+        self.fence(result)?;
+        self.auto_checkpoint();
+        Ok(())
+    }
     pub fn rollback(&mut self) -> Result<()> {
-        let undo = self
-            .undo
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("no active statement"))?;
-        self.pager.header = undo.header;
-        for slot in &mut self.frames {
-            if let Some(f) = slot {
-                if f.id.0 >= undo.header.pages {
-                    self.index.remove(&f.id);
-                    *slot = None;
-                }
+        self.healthy()?;
+        let u = self.undo.as_ref().context("no active transaction")?;
+        self.pager.header = u.header;
+        for id in &self.changed {
+            if let Some(i) = self.index.remove(id) {
+                self.frames[i] = None;
             }
         }
-        //Keep scratch offsets stable. A rolled-back page number can be reused.
-        for (id, data) in undo.original {
-            self.write(id, *data)?;
-        }
+        self.spill = Spill::default();
+        let result = self.pager.wal.rollback(u.tx_id);
+        self.fence(result)?;
+        self.changed.clear();
+        self.undo = None;
+        self.auto_checkpoint();
         Ok(())
     }
 
-    ///Make committed changes recoverable without changing the cache's dirty flags.
+    ///Publish raw page API writes. SQL callers use explicit begin/commit.
     pub fn persist(&mut self) -> Result<()> {
-        ensure!(self.undo.is_none(), "statement is still active");
-        if !self.changed {
+        self.healthy()?;
+        ensure!(!self.in_transaction(), "transaction is still active");
+        if self.changed.is_empty() {
             return Ok(());
         }
-        let mut ids: Vec<_> = self
-            .spill
-            .slots
-            .keys()
-            .copied()
-            .filter(|id| id.0 < self.pager.header.pages && !self.index.contains_key(id))
-            .collect();
-        ids.sort_unstable();
-        let resident = self.frames.iter().flatten().filter(|f| f.dirty);
-        let count = ids.len() + resident.clone().count();
-        self.counters.disk_reads += ids.len() as u64;
-        let spilled = ids.into_iter().map(|id| Ok((id, self.spill.read(id)?)));
-        self.pager
-            .publish(spilled.chain(resident.map(|f| Ok((f.id, *f.data)))), count)?;
-        self.counters.disk_writes += count as u64;
-        self.published = true;
-        self.changed = false;
+        let result = self.pager.wal.begin().and_then(|tx| self.publish(tx));
+        self.fence(result)?;
+        self.auto_checkpoint();
         Ok(())
     }
-
-    pub fn checkpoint(&mut self) -> Result<()> {
-        self.persist()?;
-        if self.published {
-            self.counters.disk_writes += self.pager.apply()?;
-            self.published = false;
-            self.spill = Spill::default();
-            for frame in self.frames.iter_mut().flatten() {
-                frame.dirty = false;
-            }
+    fn auto_checkpoint(&mut self) {
+        if self.pager.wal.bytes() >= self.wal_limit
+            || self.pager.wal.dirty_pages() >= self.dirty_limit
+        {
+            //A durable COMMIT remains successful even if later maintenance fails.
+            let _ = self.apply();
+        }
+    }
+    fn apply(&mut self) -> Result<()> {
+        self.healthy()?;
+        let result = self.pager.checkpoint();
+        self.counters.disk_writes += self.fence(result)?;
+        for f in self.frames.iter_mut().flatten() {
+            f.dirty = false;
         }
         Ok(())
+    }
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.persist()?;
+        self.apply()
     }
     pub fn flush(&mut self) -> Result<()> {
         self.checkpoint()
@@ -342,7 +463,10 @@ impl BufferPool {
 
 impl Drop for BufferPool {
     fn drop(&mut self) {
-        if self.undo.is_some() && self.rollback().is_err() {
+        if self.is_faulted() {
+            return;
+        }
+        if self.in_transaction() && self.rollback().is_err() {
             return;
         }
         let _ = self.checkpoint();

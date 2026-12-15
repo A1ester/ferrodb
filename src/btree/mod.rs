@@ -4,8 +4,11 @@
 //! leaves own row payloads. The caller persists the root ID after mutation.
 
 mod balance;
+mod cursor;
 mod page;
 
+pub use cursor::Cursor;
+pub(crate) use page::INLINE_LIMIT;
 pub use page::MAX_VALUE_SIZE;
 
 use crate::storage::{BufferPool, PageId};
@@ -116,44 +119,28 @@ impl BPlusTree {
         Ok(true)
     }
 
-    ///Inclusive scan, with either endpoint optionally unbounded.
+    ///Collect a complete inclusive range for callers that need an owned snapshot.
+    ///Use `cursor` for incremental reads and early termination.
     pub fn range_scan(
         &self,
         pool: &mut BufferPool,
         low: Option<i64>,
         high: Option<i64>,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
-        let low = low.unwrap_or(i64::MIN);
-        let high = high.unwrap_or(i64::MAX);
-        let mut result = Vec::new();
-        if low > high {
-            return Ok(result);
-        }
-        let (_, _, mut leaf) = self.descend(pool, low)?;
-        loop {
-            let next = leaf.next;
-            let last = leaf.entries.last().map(|e| e.key);
-            for entry in leaf.entries {
-                if entry.key > high {
-                    return Ok(result);
-                }
-                if entry.key >= low {
-                    result.push((entry.key, entry.value.load(pool)?));
-                }
+        self.cursor(pool, low, high).collect()
+    }
+
+    ///Read the rightmost leaf without changing replacement order or cache statistics.
+    pub fn max_key(&self, pool: &mut BufferPool) -> Result<Option<i64>> {
+        check_order(self.order)?;
+        let mut id = self.root;
+        for _ in 0..MAX_LEVELS {
+            match Node::decode(&pool.peek(id)?, self.order)? {
+                Node::Internal(b) => id = *b.children.last().context("empty internal node")?,
+                Node::Leaf(l) => return Ok(l.entries.last().map(|entry| entry.key)),
             }
-            if next.0 == 0 || last == Some(high) {
-                return Ok(result);
-            }
-            let Node::Leaf(right) = Node::read(pool, next, self.order)? else {
-                bail!("leaf points to an internal page");
-            };
-            let first = right.entries.first().context("empty leaf in chain")?.key;
-            ensure!(
-                first > last.context("empty predecessor")?,
-                "out-of-order leaf chain"
-            );
-            leaf = right;
         }
+        bail!("B+ tree exceeds the page address space or contains a cycle")
     }
 
     ///Visit every tree page once and validate all separator bounds and links.
@@ -169,7 +156,7 @@ impl BPlusTree {
             let mut leaves = 0;
             for (i, &(id, low, high)) in current.iter().enumerate() {
                 ensure!(seen.insert(id), "repeated B+ tree page {}", id.0);
-                match Node::read(pool, id, self.order)? {
+                match Node::decode(&pool.peek(id)?, self.order)? {
                     Node::Leaf(leaf) => {
                         leaves += 1;
                         let keys: Vec<_> = leaf.entries.iter().map(|e| e.key).collect();

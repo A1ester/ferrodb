@@ -336,3 +336,46 @@ fn deep_nesting_is_bounded_and_long_conjunctions_are_flat() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn explicit_transaction_errors_restore_ddl_and_rows_even_across_calls() -> Result<()> {
+    let (mut db, _dir) = database()?;
+    let schema = db.schema();
+    let rows = db.execute("SELECT * FROM items")?.rows;
+    for invalid in [
+        "SELECT FROM",
+        "DROP TABLE missing",
+        "SELECT unknown FROM items",
+        "BEGIN",
+        "CHECKPOINT",
+        "INSERT INTO items VALUES(1,'duplicate',1,1)",
+    ] {
+        db.execute_batch(
+            "BEGIN; DELETE FROM items WHERE id=6; CREATE TABLE extra(k INT PRIMARY KEY)",
+        )?;
+        assert!(db.in_transaction());
+        assert_eq!(db.execute("SELECT id FROM items")?.rows.len(), 5);
+        assert!(db.execute(invalid).is_err(), "{invalid}");
+        assert!(!db.in_transaction());
+        assert!(db.execute("COMMIT").is_err());
+        assert_eq!(db.schema(), schema);
+        assert_eq!(db.execute("SELECT * FROM items")?.rows, rows);
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_reads_bypass_the_cache_and_suggest_the_real_next_key() -> Result<()> {
+    let (mut db, _dir) = database()?;
+    db.execute("DELETE FROM items WHERE id=4")?;
+    let visits = db.pool.page_visits();
+    assert_eq!(db.next_key("items")?, 7);
+    assert_eq!(db.schema()[0]["order"], 4);
+    db.inspect("items")?;
+    assert_eq!(db.pool.page_visits(), visits);
+    db.execute_batch("BEGIN; INSERT INTO items VALUES (9223372036854775807,'max',1,1)")?;
+    assert!(db.next_key("items").is_err());
+    db.execute("ROLLBACK")?;
+    assert_eq!(db.next_key("items")?, 7);
+    Ok(())
+}

@@ -17,7 +17,19 @@ fn app() -> Result<(TempDir, Router)> {
 }
 
 async fn send(app: &Router, uri: &str, payload: Option<Value>) -> Result<(StatusCode, Value)> {
-    let builder = Request::builder().uri(uri).header("host", "127.0.0.1:8080");
+    send_as(app, uri, payload, &[]).await
+}
+
+async fn send_as(
+    app: &Router,
+    uri: &str,
+    payload: Option<Value>,
+    headers: &[(&str, &str)],
+) -> Result<(StatusCode, Value)> {
+    let mut builder = Request::builder().uri(uri).header("host", "127.0.0.1:8080");
+    for &(name, value) in headers {
+        builder = builder.header(name, value);
+    }
     let req = match payload {
         Some(v) => builder
             .method("POST")
@@ -83,6 +95,16 @@ async fn status_sample_and_safe_reload() -> Result<()> {
     assert_eq!(schema["tables"].as_array().unwrap().len(), 3);
     assert_eq!(schema["tables"][1]["columns"][0]["primary"], true);
     assert_eq!(schema["tables"][1]["rows"], 24);
+    let wal = ok(&router, "/api/wal", None).await?;
+    assert_eq!(
+        wal["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "COMMIT")
+            .count(),
+        1
+    );
     sql(&router, "UPDATE orders SET amount = 713.5 WHERE id = 3").await?;
     ok(&router, "/api/sample", Some(json!({}))).await?;
     assert_eq!(
@@ -95,6 +117,14 @@ async fn status_sample_and_safe_reload() -> Result<()> {
 #[tokio::test]
 async fn sample_conflict_does_not_touch_existing_objects() -> Result<()> {
     let (_dir, router) = app()?;
+    sql(&router, "BEGIN").await?;
+    ok(&router, "/api/sample", Some(json!({}))).await?;
+    assert_eq!(ok(&router, "/api/wal", None).await?["state"], "active");
+    sql(&router, "ROLLBACK").await?;
+    assert!(sql(&router, "SHOW TABLES").await?["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     sql(
         &router,
         "CREATE TABLE products (id INT PRIMARY KEY); INSERT INTO products VALUES (99)",
@@ -107,6 +137,43 @@ async fn sample_conflict_does_not_touch_existing_objects() -> Result<()> {
         sql(&router, "SHOW TABLES").await?["rows"],
         json!([["products", 1]])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_rollback_exposes_only_diagnostics_and_never_republishes() -> Result<()> {
+    use std::fs;
+    let (dir, router) = app()?;
+    sql(
+        &router,
+        "BEGIN; CREATE TABLE transient (id INT PRIMARY KEY)",
+    )
+    .await?;
+    let db = dir.path().join("studio.db");
+    let wal = dir.path().join("studio.db.wal");
+    //Simulate storage damage between BEGIN and ROLLBACK.
+    let file = fs::OpenOptions::new().write(true).open(&wal)?;
+    file.set_len(0)?;
+    drop(file);
+    let tx = "/api/transaction";
+    let (status, _) = send(&router, tx, Some(json!({"action":"rollback"}))).await?;
+    assert_eq!(status, 500);
+    assert_eq!(ok(&router, "/api/wal", None).await?["state"], "faulted");
+    for (url, body) in [
+        ("/api/status", None),
+        ("/api/page/0", None),
+        (
+            "/api/query",
+            Some(json!({"sql":"CREATE TABLE retry (id INT PRIMARY KEY)"})),
+        ),
+        ("/api/checkpoint", Some(json!({}))),
+        (tx, Some(json!({"action":"commit"}))),
+    ] {
+        assert_eq!(send(&router, url, body).await?.0, 503);
+    }
+    drop(router);
+    assert_eq!(wal.metadata()?.len(), 0);
+    assert_eq!(Database::open(db, 2, 4)?.schema(), json!([]));
     Ok(())
 }
 
@@ -147,7 +214,8 @@ async fn pool_checkpoint_and_partial_batch_recovery() -> Result<()> {
     let(code,b)=send(&router,"/api/query",Some(json!({"sql":"CREATE TABLE t(id INT PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2),(1);"}))).await?;
     assert_eq!(code, 400);
     assert!(b["error"].is_string());
-    assert!(dir.path().join("studio.db.journal").exists());
+    let wal = dir.path().join("studio.db.wal");
+    assert!(wal.metadata()?.len() > 0);
     let dirty = ok(&router, "/api/buffer", None).await?;
     assert_eq!(dirty["frames"].as_array().unwrap().len(), 64);
     assert!(dirty["frames"]
@@ -161,10 +229,212 @@ async fn pool_checkpoint_and_partial_batch_recovery() -> Result<()> {
         .unwrap()
         .iter()
         .all(|f| f["dirty"] == false));
-    assert!(!dir.path().join("studio.db.journal").exists());
+    assert_eq!(wal.metadata()?.len(), 0);
     drop(router);
     let mut db = Database::open(dir.path().join("studio.db"), 2, 4)?;
     assert_eq!(db.execute("SELECT * FROM t")?.rows, vec![vec![json!(1)]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn transactions_follow_the_session_even_for_raw_sql() -> Result<()> {
+    let (_dir, router) = app()?;
+    let mine = [("x-ferro-session", "first")];
+    let other = [("x-ferro-session", "second")];
+    let control = "/api/transaction";
+    let (_, wal) = send_as(&router, control, Some(json!({"action":"begin"})), &mine).await?;
+    assert_eq!(wal["state"], "active");
+    assert_eq!(wal["owned"], true);
+    let tx = wal["tx_id"].as_u64().unwrap().to_string();
+    let guarded = [mine[0], ("x-ferro-tx", tx.as_str())];
+    let create = json!({"sql":"CREATE TABLE pending (id INT PRIMARY KEY)"});
+    assert_eq!(
+        send_as(&router, "/api/query", Some(create.clone()), &guarded)
+            .await?
+            .0,
+        200
+    );
+    for (uri, data) in [
+        ("/api/status", None),
+        ("/api/page/0", None),
+        ("/api/btree/pending", None),
+        ("/api/tree?table=pending", None),
+        ("/api/next-key?table=pending", None),
+        (control, Some(json!({"action":"commit"}))),
+        ("/api/query", Some(json!({"sql":"ROLLBACK"}))),
+        ("/api/checkpoint", Some(json!({}))),
+        ("/api/sample", Some(json!({}))),
+    ] {
+        assert_eq!(send_as(&router, uri, data, &other).await?.0, 409, "{uri}");
+    }
+    assert_eq!(send(&router, "/api/status", None).await?.0, 409);
+    assert_eq!(
+        send_as(&router, "/api/wal", None, &other).await?.1["owned"],
+        false
+    );
+    let (_, rolled) = send_as(
+        &router,
+        control,
+        Some(json!({"action":"rollback"})),
+        &guarded,
+    )
+    .await?;
+    assert_eq!(rolled["state"], "idle");
+    assert_eq!(
+        send_as(&router, "/api/query", Some(create), &guarded)
+            .await?
+            .0,
+        409
+    );
+    assert_eq!(ok(&router, "/api/status", None).await?["tables"], json!([]));
+    let begin = json!({"sql":"BEGIN TRANSACTION; CREATE TABLE visible (id INT PRIMARY KEY)"});
+    assert_eq!(
+        send_as(&router, "/api/query", Some(begin), &other).await?.0,
+        200
+    );
+    assert_eq!(
+        send_as(&router, control, Some(json!({"action":"commit"})), &mine)
+            .await?
+            .0,
+        409
+    );
+    let (_, committed) =
+        send_as(&router, control, Some(json!({"action":"commit"})), &other).await?;
+    assert_eq!(committed["state"], "idle");
+    assert!(committed["wal_bytes"].as_u64().unwrap() > 0);
+    let events = committed["events"].as_array().unwrap();
+    for tag in ["BEGIN", "ROLLBACK", "PAGE_WRITE", "COMMIT"] {
+        assert!(
+            events.iter().any(|e| e["kind"] == tag),
+            "{tag} missing in {events:?}"
+        );
+    }
+    assert_eq!(
+        sql(&router, "SHOW TABLES").await?["rows"],
+        json!([["visible", 0]])
+    );
+    let checkpoint = ok(&router, control, Some(json!({"action":"checkpoint"}))).await?;
+    assert_eq!(checkpoint["wal_bytes"], 0);
+    assert_eq!(checkpoint["lsn"], checkpoint["checkpoint_lsn"]);
+    assert_eq!(
+        send(&router, control, Some(json!({"action":"bogus"})))
+            .await?
+            .0,
+        400
+    );
+    Ok(())
+}
+
+fn check_layout(info: &Value) {
+    assert_eq!(info["bytes"].as_array().unwrap().len(), 4096);
+    assert_eq!(
+        info["used"].as_u64().unwrap() + info["free"].as_u64().unwrap(),
+        4096
+    );
+    let mut end = 0;
+    for field in info["fields"].as_array().unwrap() {
+        assert_eq!(field["start"], end);
+        let next = field["end"].as_u64().unwrap();
+        assert!(next > end && next <= 4096);
+        end = next;
+    }
+    assert_eq!(end, 4096);
+}
+
+#[tokio::test]
+async fn page_and_tree_inspection_bypass_even_a_one_frame_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("studio.db");
+    let db = Database::open(&path, 1, 4)?;
+    let router = web::router(Arc::new(Mutex::new(db)), 4);
+    let insert = format!("CREATE TABLE t(id INT PRIMARY KEY,v TEXT); INSERT INTO t VALUES (1,'{}'),(3,'b'),(5,'c'),(7,'d')", "x".repeat(6000));
+    sql(&router, &insert).await?;
+    let stats = ok(&router, "/api/buffer", None).await?;
+    let tree = ok(&router, "/api/btree/t", None).await?;
+    assert_eq!(ok(&router, "/api/tree?table=t", None).await?, tree);
+    let root_id = tree["root"].as_u64().unwrap();
+    let leaf_id = tree["levels"][1][0]["id"].as_u64().unwrap();
+    let root = ok(&router, &format!("/api/page/{root_id}"), None).await?;
+    let leaf = ok(&router, &format!("/api/page/{leaf_id}"), None).await?;
+    assert_eq!(root["kind"], "Internal");
+    assert_eq!(leaf["kind"], "Leaf");
+    assert_eq!(leaf["dirty"], true);
+    assert!(leaf["page_lsn"].is_number());
+    assert_eq!(
+        leaf["entries"],
+        tree["levels"][1][0]["keys"].as_array().unwrap().len()
+    );
+    assert_eq!(leaf["next"], tree["levels"][1][1]["id"]);
+    let raw: Vec<u8> = serde_json::from_value(leaf["bytes"].clone())?;
+    assert_eq!(&raw[..4], b"BPL1");
+    assert_eq!(i64::from_le_bytes(raw[12..20].try_into()?), 1);
+    let kinds: Vec<_> = leaf["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["kind"].as_str().unwrap())
+        .collect();
+    for name in ["header", "key", "length", "data", "free"] {
+        assert!(kinds.contains(&name));
+    }
+    let overflow_id = u32::from_le_bytes(raw[24..28].try_into()?);
+    let overflow = ok(&router, &format!("/api/page/{overflow_id}"), None).await?;
+    assert_eq!(overflow["kind"], "Overflow");
+    assert_eq!(overflow["used"], 4096);
+    let header = ok(&router, "/api/page/0", None).await?;
+    assert_eq!(header["kind"], "Header");
+    let header_bytes: Vec<u8> = serde_json::from_value(header["bytes"].clone())?;
+    let catalog_id = u32::from_le_bytes(header_bytes[16..20].try_into()?);
+    let catalog = ok(&router, &format!("/api/page/{catalog_id}"), None).await?;
+    assert_eq!(catalog["kind"], "Catalog");
+    for info in [&header, &root, &leaf, &overflow, &catalog] {
+        check_layout(info);
+    }
+    assert_eq!(ok(&router, "/api/next-key?table=t", None).await?["key"], 8);
+    for uri in [
+        "/api/page/-1",
+        "/api/page/4294967295",
+        "/api/page/invalid",
+        "/api/btree/missing",
+    ] {
+        assert_eq!(send(&router, uri, None).await?.0, 400);
+    }
+    assert_eq!(ok(&router, "/api/buffer", None).await?, stats);
+    ok(&router, "/api/checkpoint", Some(json!({}))).await?;
+    let after = ok(&router, &format!("/api/page/{leaf_id}"), None).await?;
+    assert_eq!(after["dirty"], false);
+    assert_eq!(after["bytes"], leaf["bytes"]);
+    drop(router);
+    let file = std::fs::read(&path)?;
+    let offset = leaf_id as usize * 4096;
+    assert_eq!(&file[offset..offset + 4096], raw.as_slice());
+    let db = Database::open(path, 1, 128)?;
+    let router = web::router(Arc::new(Mutex::new(db)), 128);
+    let info = ok(&router, "/api/status", None).await?;
+    assert_eq!(info["order"], 128);
+    assert_eq!(info["tables"][0]["order"], 4);
+    sql(&router, "DROP TABLE t").await?;
+    let freed = ok(&router, &format!("/api/page/{leaf_id}"), None).await?;
+    assert_eq!(freed["kind"], "Free");
+    check_layout(&freed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn analyzed_plan_reports_runtime_and_query_page_ids() -> Result<()> {
+    let (_dir, router) = app()?;
+    ok(&router, "/api/sample", Some(json!({}))).await?;
+    let explain = sql(&router, "EXPLAIN SELECT id FROM orders LIMIT 3").await?;
+    assert_eq!(explain["kind"], "explain");
+    assert!(explain["operator"]["actual_rows"].is_null());
+    let result = sql(&router, "EXPLAIN ANALYZE SELECT id FROM orders LIMIT 3").await?;
+    assert_eq!(result["kind"], "analyze");
+    assert_eq!(result["scanned_rows"], 3);
+    assert_eq!(result["operator"]["actual_rows"], 3);
+    assert!(result["operator"]["estimated_rows"].is_number());
+    assert!(result["operator"]["elapsed_us"].is_number());
+    let tree = ok(&router, "/api/btree/orders", None).await?;
+    assert_eq!(result["visited_pages"][0], tree["root"]);
     Ok(())
 }
 

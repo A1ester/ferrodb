@@ -16,6 +16,14 @@ pub struct Measurement {
     pub index_scanned: usize,
     pub seq_scanned: usize,
     pub iterations: usize,
+    pub index_p50_us: f64,
+    pub index_p95_us: f64,
+    pub seq_p50_us: f64,
+    pub seq_p95_us: f64,
+    pub limit_us: f64,
+    pub full_us: f64,
+    pub limit_scanned: usize,
+    pub full_scanned: usize,
 }
 
 pub fn run(rows: usize) -> Result<Measurement> {
@@ -45,7 +53,10 @@ pub fn run(rows: usize) -> Result<Measurement> {
     }
     db.checkpoint()?;
     let write_ms = start.elapsed().as_secs_f64() * 1000.;
-    let iterations = 16;
+    let iterations = 32;
+    let mut latency = [Vec::new(), Vec::new()];
+    let mut range_counts = [0; 2];
+    let mut ranges = [0.0; 2];
     let mut elapsed = [0.0; 2];
     let mut scanned = [0; 2];
     //Two warm-up pairs; alternate which plan runs first on subsequent pairs.
@@ -64,7 +75,12 @@ pub fn run(rows: usize) -> Result<Measurement> {
             );
             scanned[j] = output.scanned_rows;
             ensure!(scanned[j] == [1, rows][j], "incorrect scan cardinality");
+            ensure!(
+                output.rows.len() == 1 && output.rows[0][0] == format!("event-{key}"),
+                "unexpected row"
+            );
             if i >= 2 {
+                latency[j].push(us);
                 elapsed[j] += us;
             }
             results.push(output.rows);
@@ -74,6 +90,31 @@ pub fn run(rows: usize) -> Result<Measurement> {
             "query mismatch"
         );
     }
+    //Measure a complete result against an early stop, including projection.
+    for i in 0..iterations + 2 {
+        for j in [i % 2, 1 - i % 2] {
+            let sql = ["SELECT id FROM events LIMIT 10", "SELECT id FROM events"][j];
+            let start = Instant::now();
+            let output = db.execute(sql)?;
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            range_counts[j] = output.scanned_rows;
+            let count = [10, rows][j];
+            ensure!(
+                output.scanned_rows == count
+                    && output.rows.len() == count
+                    && output.rows[9][0] == 9
+                    && output.rows[count - 1][0] == count - 1,
+                "incorrect LIMIT scan"
+            );
+            if i >= 2 {
+                ranges[j] += us;
+            }
+        }
+    }
+    for v in &mut latency {
+        v.sort_by(f64::total_cmp);
+    }
+    let pct = |j: usize, p: usize| latency[j][(p * iterations).div_ceil(100) - 1];
     let [index_us, seq_us] = elapsed.map(|v| v / iterations as f64);
     Ok(Measurement {
         rows,
@@ -84,5 +125,13 @@ pub fn run(rows: usize) -> Result<Measurement> {
         index_scanned: scanned[0],
         seq_scanned: scanned[1],
         iterations,
+        index_p50_us: pct(0, 50),
+        index_p95_us: pct(0, 95),
+        seq_p50_us: pct(1, 50),
+        seq_p95_us: pct(1, 95),
+        limit_us: ranges[0] / iterations as f64,
+        full_us: ranges[1] / iterations as f64,
+        limit_scanned: range_counts[0],
+        full_scanned: range_counts[1],
     })
 }

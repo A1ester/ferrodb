@@ -1,10 +1,10 @@
 //! Line-oriented shell for the embedded engine.
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::Value;
 
-use crate::sql::{Database, QueryResult};
+use crate::sql::{Database, Operator, QueryResult};
 
 const HELP: &str = "\
 Finish SQL with a semicolon. Strings escape apostrophes with ''.
@@ -22,8 +22,28 @@ pub fn run(db: &mut Database) -> Result<()> {
 /// Run the same shell over streams, optionally displaying terminal prompts.
 pub fn run_with_io(
     db: &mut Database,
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut output: impl Write,
+    interactive: bool,
+) -> Result<()> {
+    let result = read_commands(db, input, &mut output, interactive);
+    //EOF, .quit, a broken pipe and input errors must never commit an open batch.
+    if db.in_transaction() && !db.pool.is_faulted() {
+        db.execute("ROLLBACK")?;
+        if result.is_ok() {
+            if !interactive {
+                bail!("uncommitted transaction rolled back at end of script");
+            }
+            writeln!(output, "Open transaction rolled back.")?;
+        }
+    }
+    result
+}
+
+fn read_commands(
+    db: &mut Database,
+    mut input: impl BufRead,
+    output: &mut impl Write,
     interactive: bool,
 ) -> Result<()> {
     if interactive {
@@ -44,7 +64,7 @@ pub fn run_with_io(
         line.clear();
         if input.read_line(&mut line)? == 0 {
             if !script.text.is_empty() {
-                submit(db, &mut output, &script.text)?;
+                submit(db, output, &script.text, interactive)?;
             }
             break;
         }
@@ -53,19 +73,21 @@ pub fn run_with_io(
             match args.as_slice() {
                 [".quit"] | [".exit"] => break,
                 [".help"] => writeln!(output, "{HELP}")?,
-                [".tables"] => submit(db, &mut output, "SHOW TABLES")?,
+                [".tables"] => submit(db, output, "SHOW TABLES", interactive)?,
                 [".schema", name]
                     if name
                         .trim_end_matches(';')
                         .chars()
                         .all(|c| c == '_' || c.is_alphanumeric()) =>
                 {
-                    submit(db, &mut output, &format!("DESCRIBE {name}"))?
+                    submit(db, output, &format!("DESCRIBE {name}"), interactive)?
                 }
-                [".checkpoint"] => {
-                    db.checkpoint()?;
-                    writeln!(output, "Checkpoint complete")?;
-                }
+                [".checkpoint"] => match db.checkpoint() {
+                    Ok(()) => writeln!(output, "Checkpoint complete")?,
+                    Err(e) if interactive => writeln!(output, "Error: {e}")?,
+                    Err(e) => return Err(e),
+                },
+                _ if !interactive => bail!("Unknown command or arguments: {}", line.trim()),
                 _ => writeln!(
                     output,
                     "Unknown command or arguments. Type .help for usage."
@@ -76,7 +98,7 @@ pub fn run_with_io(
         script.push(&line);
         if script.finished() {
             if script.has_sql {
-                submit(db, &mut output, &script.text)?;
+                submit(db, output, &script.text, interactive)?;
             }
             script = Script::default();
         }
@@ -84,17 +106,15 @@ pub fn run_with_io(
     Ok(())
 }
 
-fn submit(db: &mut Database, output: &mut impl Write, sql: &str) -> Result<()> {
-    let result = db.execute_batch(sql);
-    //A runtime error can follow successful writes in the same batch.
-    db.checkpoint()?;
-    match result {
+fn submit(db: &mut Database, output: &mut impl Write, sql: &str, interactive: bool) -> Result<()> {
+    match db.execute_batch(sql) {
         Ok(results) => {
             for query in results {
                 print_result(output, query)?;
             }
         }
-        Err(error) => writeln!(output, "Error: {error}")?,
+        Err(error) if interactive && !db.pool.is_faulted() => writeln!(output, "Error: {error}")?,
+        Err(error) => return Err(error),
     }
     Ok(())
 }
@@ -115,6 +135,11 @@ fn print_result(output: &mut impl Write, result: QueryResult) -> Result<()> {
             writeln!(output)?;
         }
     }
+    if matches!(result.kind.as_str(), "explain" | "analyze") {
+        if let Some(plan) = &result.operator {
+            print_plan(output, plan, 0)?;
+        }
+    }
     writeln!(
         output,
         "{}  rows={}  affected={}  scanned={}  reads={}  {:.3} ms",
@@ -125,6 +150,24 @@ fn print_result(output: &mut impl Write, result: QueryResult) -> Result<()> {
         result.page_reads,
         result.elapsed_ms,
     )?;
+    Ok(())
+}
+
+fn print_plan(output: &mut impl Write, op: &Operator, depth: usize) -> io::Result<()> {
+    write!(
+        output,
+        "{}{}  estimated={}",
+        "  ".repeat(depth),
+        op.name,
+        op.estimated_rows
+    )?;
+    if let (Some(rows), Some(pages), Some(us)) = (op.actual_rows, op.pages, op.elapsed_us) {
+        write!(output, "  actual={rows}  pages={pages}  {us:.3} us")?;
+    }
+    writeln!(output)?;
+    for child in &op.children {
+        print_plan(output, child, depth + 1)?;
+    }
     Ok(())
 }
 

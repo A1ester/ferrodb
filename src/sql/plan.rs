@@ -113,36 +113,78 @@ pub(super) struct Plan {
     pub intervals: Option<Vec<Interval>>,
     filter: Option<Expr<usize>>,
     pub cost: f64,
+    pub seq_cost: f64,
+    pub index_cost: Option<f64>,
+    pub filtered_rows: usize,
     pub estimated_rows: usize,
 }
 
 impl Plan {
-    pub fn bind(table: &Table, filter: Option<Expr<String>>) -> Result<Self> {
+    ///Only pass a row budget if output can stop without a blocking sort.
+    pub fn bind(
+        table: &Table,
+        filter: Option<Expr<String>>,
+        budget: Option<usize>,
+    ) -> Result<Self> {
         let filter = filter.map(|term| term.bind(table)).transpose()?;
-        let intervals = filter.as_ref().and_then(|term| term.intervals(table.key));
-        //Estimates count logical work units: tree descents + candidates. With
-        //no histogram, one third of a table is a heuristic for a range.
-        let (cost, estimated_rows) = if let Some(ranges) = &intervals {
-            let depth = (table.rows.max(1) as f64)
-                .log(table.order as f64)
-                .ceil()
-                .max(1.0);
-            let candidates = ranges
-                .iter()
-                .fold(0usize, |acc, (lo, hi)| {
-                    let width = hi.abs_diff(*lo).saturating_add(1);
-                    let count = width.min(table.rows.div_ceil(3) as u64) as usize;
-                    acc.saturating_add(count)
-                })
-                .min(table.rows);
-            (depth * ranges.len() as f64 + candidates as f64, candidates)
+        let bounds = filter.as_ref().and_then(|term| term.intervals(table.key));
+        let rows = table.rows;
+        let depth = (rows.max(1) as f64).log(table.order as f64).ceil().max(1.0);
+        //Finite intervals have at most one row per integer. With no histogram,
+        //assume a third of the table for a one-sided range or residual-only scan.
+        let matches = match &bounds {
+            Some(ranges) => ranges.iter().fold(0usize, |acc, &(lo, hi)| {
+                let width = lo.abs_diff(hi).saturating_add(1).min(rows as u64) as usize;
+                let count = match (lo, hi) {
+                    (i64::MIN, i64::MAX) => rows,
+                    (i64::MIN, _) | (_, i64::MAX) => width.min(rows.div_ceil(3)),
+                    _ => width,
+                };
+                acc.saturating_add(count).min(rows)
+            }),
+            None if filter.is_some() => rows.div_ceil(3),
+            None => rows,
+        };
+        let filtered_rows = matches.min(budget.unwrap_or(usize::MAX));
+        //Estimate the fraction of uniformly distributed input needed to fill
+        //a limit. A sequential scan descends once to reach the first leaf.
+        let prefix = |input: usize| {
+            if budget == Some(0) {
+                0
+            } else if filtered_rows < matches {
+                ((input as u128 * filtered_rows as u128).div_ceil(matches as u128)) as usize
+            } else {
+                input
+            }
+        };
+        let seq_cost = if budget == Some(0) {
+            0.
         } else {
-            (table.rows as f64, table.rows)
+            depth + prefix(rows) as f64
+        };
+        let index_cost = bounds
+            .as_ref()
+            .map(|ranges| depth * prefix(ranges.len()) as f64 + filtered_rows as f64);
+        //Prefer a direct point probe on ties. A broad interval over the entire
+        //key domain has no advantage over one forward leaf traversal.
+        let intervals = bounds.filter(|ranges| {
+            index_cost.is_some_and(|cost| {
+                cost < seq_cost
+                    || (cost == seq_cost && matches!(ranges.as_slice(), [(lo, hi)] if lo == hi))
+            })
+        });
+        let (cost, estimated_rows) = if intervals.is_some() {
+            (index_cost.unwrap(), filtered_rows)
+        } else {
+            (seq_cost, prefix(rows))
         };
         Ok(Self {
             intervals,
             filter,
             cost,
+            seq_cost,
+            index_cost,
+            filtered_rows,
             estimated_rows,
         })
     }
@@ -157,5 +199,9 @@ impl Plan {
 
     pub fn matches(&self, row: &Row) -> bool {
         self.filter.as_ref().is_none_or(|p| p.matches(row))
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some()
     }
 }

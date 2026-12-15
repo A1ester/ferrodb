@@ -157,7 +157,10 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .doc.open > button:first-child { color: var(--text) }
 .doc > button:first-child i { color: var(--brand) }
 .doc > button.icon-button { min-height: 20px; width: 20px }
-#history-toggle { margin-left: auto; padding-right: 3px; flex-shrink: 0 }
+#tx-indicator { margin-left: auto; min-width: 0; flex: none }
+#tx-indicator.active, .badge.pending { color: var(--gold); background: var(--dirty-bg) }
+#tx-indicator.faulted, .badge.faulted { color: var(--warn); background: var(--warn-bg) }
+#history-toggle { padding-right: 3px; flex-shrink: 0 }
 #history-toggle i:last-child { width: 12px }
 #history {
   position: absolute; top: 34px; right: 8px; z-index: 6; width: min(440px,95%);
@@ -174,6 +177,7 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .snippets { padding: 0 13px; height: 33px; gap: 2px; border-bottom: 1px solid var(--hairline); overflow-x: auto; scrollbar-width: none; white-space: nowrap }
 .snippets span { font-size: 11px; padding-right: 7px }
 .snippets button { font: 11px var(--mono); padding: 2px 7px; min-height: 22px }
+#analyze { color: var(--brand) }
 #position { margin-left: auto; padding: 0 0 0 12px; font: 11px var(--mono) }
 .source { display: flex; min-height: 0; flex: 1; overflow: hidden; font: 14px/var(--leading) var(--mono) }
 #gutter {
@@ -196,11 +200,11 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .num { color: var(--purple) }
 .comment { color: var(--muted) }
 .tabs { overflow-x: auto; scrollbar-width: none; padding-inline: 5px; gap: 2px }
-.tabs button { height: 100%; padding-inline: 13px; border-radius: 0; flex-shrink: 0; font-size: 12px }
+.tabs button { height: 100%; padding-inline: 10px; border-radius: 0; flex-shrink: 0; font-size: 12px }
 .tabs button[aria-selected=true] { background: var(--canvas); box-shadow: inset 0 -2px var(--brand); color: var(--brand); font-weight: 600 }
 .tabs i { height: 15px; width: 15px }
 .view { flex: 1; min-height: 0; min-width: 0 }
-#grid, #tree { display: flex; flex-direction: column }
+#grid, #tree, #page, #wal { display: flex; flex-direction: column }
 .tools { padding: 0 10px 0 14px; gap: 6px; min-height: 39px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow-x: auto; font-size: 12px }
 .tools strong { font-size: 13px }
 .tools .search { margin: 0 0 0 auto; width: 180px; height: 26px }
@@ -269,6 +273,7 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 #tree-empty { pointer-events: none; overflow: auto }
 #tree .legend { border-top: 1px solid var(--line); margin: 0; padding-inline: 13px }
 #tip path { fill: var(--brand) }
+#hit-tip path { fill: var(--gold) }
 #topology path { fill: none; stroke: var(--strong); stroke-width: 1.5px }
 #topology path.link { stroke: var(--brand); stroke-dasharray: 4 3; marker-end: url(#tip) }
 #topology text { font: 12px var(--mono); text-anchor: middle; fill: var(--text) }
@@ -276,12 +281,70 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 #topology .internal { fill: var(--blue-bg); stroke: var(--blue) }
 #topology .leaf { fill: var(--brand-tint); stroke: var(--brand) }
 #topology line { stroke: var(--strong); stroke-width: .8 }
-#plan .trace { padding: 18px; display: flex; gap: 13px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid var(--line) }
+#topology g { cursor: pointer; outline: none }
+#topology g:is(:focus-visible,:hover) rect { stroke-width: 2.5px }
+#topology .visited rect, #topology path.visited { stroke: var(--gold); stroke-width: 2.25px }
+#topology path.visited.link { marker-end: url(#hit-tip) }
+#topology .visited rect { fill: var(--dirty-bg) }
+#topology .visited text.page { fill: var(--gold); font-weight: 600 }
+#topology .located rect { fill: var(--blue-bg); stroke: var(--purple); stroke-width: 3px }
+.legend .visited::before { content: ""; width: 9px; height: 9px; border-radius: 2px; border: 1px solid var(--gold); background: var(--dirty-bg) }
+#locate { gap: 4px; padding-right: 1px }
+#locate button { color: var(--brand) }
+#plan .trace { padding: 10px 16px; min-height: 44px; display: flex; gap: 13px; align-items: center; flex-wrap: wrap; border-bottom: 1px solid var(--line) }
+#plan .trace button { border: 1px solid var(--line); font-size: 12px; color: var(--brand) }
 .plan-name { font: 13px var(--mono); max-width: 40% }
 #plan .trace > i { color: var(--muted) }
 #plan table { min-width: 0; width: calc(100% - 36px); margin: 16px 18px; border: 1px solid var(--line) }
 #plan td:first-child, #plan th:first-child { width: 30%; text-align: left; font: 12px var(--mono) }
 #plan td { white-space: normal; overflow-wrap: anywhere; line-height: 1.6 }
+#plan table.operators { min-width: 590px }
+#plan .operators :is(td,th):not(:first-child), .chart :is(td,th):not(:first-child) { text-align: right }
+#plan .operators td, .chart td { font-family: var(--mono); font-size: 12px }
+#plan .operators td:first-child { color: var(--text) }
+#plan .operators td:last-child { color: var(--brand) }
+
+/*Page bytes*/
+#page-id { width: 104px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 4px; font-family: var(--mono) }
+#page-go, #wal button[data-tx] { border: 1px solid var(--line) }
+#page-go, #wal button[data-tx=commit] { color: var(--brand) }
+#page-body .metric { min-width: 100px; padding-inline: 15px; overflow-x: auto; scrollbar-width: thin }
+#page-body .metric strong { font-size: 15px }
+.byte-legend { padding: 9px 14px; gap: 10px; color: var(--muted); font-size: 11.5px; flex-wrap: wrap }
+.byte-legend span { display: inline-flex; gap: 5px; align-items: center }
+.byte-legend span::before, .event::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: currentColor; flex: none }
+.byte-header { color: var(--blue) }
+.byte-key { color: var(--purple) }
+.byte-length { color: var(--gold) }
+.byte-data { color: var(--brand) }
+.byte-free { color: var(--faint) }
+.dump { width: max-content; min-width: 100%; font: 13px/22px var(--mono); font-variant-ligatures: none; white-space: pre; cursor: text }
+.dump-line { display: grid; grid-template-columns: 7ch 47ch 16ch; column-gap: 2.8ch; padding-inline: 16px }
+.dump-line:nth-child(odd) { background: var(--panel) }
+.dump .dump-head { position: sticky; top: 0; background: var(--subtle); border-block: 1px solid var(--line); color: var(--secondary); line-height: 28px; font-weight: 600 }
+.dump-line:hover:not(.dump-head) { background: var(--hover) }
+.dump .address { color: var(--muted) }
+.dump .marked { color: var(--canvas); background: var(--text) }
+
+/*Transactions and log records*/
+#wal .metric strong { font-size: 15px }
+#wal .metric { overflow-x: auto; scrollbar-width: thin }
+.log-label { padding: 10px 16px; white-space: nowrap; flex-wrap: wrap }
+#db-uuid { font: 11px var(--mono) }
+#wal-log .empty { min-height: 165px }
+#wal-log table { min-width: 560px; width: 100% }
+#wal-log :is(td,th):first-child { width: 19%; padding-right: 16px }
+#wal-log td { font: 12px var(--mono); height: 30px; padding-block: 1px }
+#wal-log button { padding: 0; color: var(--brand); font: inherit; min-height: 22px }
+#wal-log button i { width: 13px }
+.log-warning { background: var(--warn-bg); color: var(--warn); padding: 7px 14px }
+.event { display: inline-flex; align-items: center; gap: 10px; color: var(--secondary); font-weight: 600 }
+.event::before { border-radius: 50% }
+.event.begin { color: var(--blue) }
+.event.commit { color: var(--brand) }
+.event.rollback { color: var(--warn) }
+.event.checkpoint { color: var(--purple) }
+.event.page_write::before { background: var(--strong) }
 #bench-body { min-height: calc(100% - 39px) }
 #bench-body .empty { min-height: 210px }
 .chart { padding: 12px 20px 10px }
@@ -289,13 +352,23 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 .chart .row strong { color: var(--text); font-family: var(--mono) }
 .chart svg { width: 100%; height: 13px; display: block; background: var(--subtle); border-radius: 2px; margin-bottom: 13px }
 .chart p { margin: 14px 0 2px; font-size: 12px; color: var(--muted) }
+.chart table { margin-top: 15px; width: 100%; min-width: 500px; border: 1px solid var(--line) }
+.chart :is(td,th):first-child { width: 24%; font: 12px var(--sans); text-align: left; color: var(--secondary) }
+@media (max-width:1180px) {
+  .tabs button { padding-inline: 7px; gap: 4px }
+  .tabs { gap: 0 }
+}
 @media (max-width:1120px) {
   :root { --side: 208px }
   .toolbar { padding-inline: 10px; gap: 10px }
   .file { padding-left: 10px }
   .actions { gap: 1px }
   .actions button { font-size: 12px; padding-inline: 6px }
-  .tabs button { padding-inline: 9px }
+  .tabs button { padding-inline: 7px }
+}
+@media (min-width:761px) and (max-width:1090px) {
+  .tabs i { display: none }
+  .tabs button { padding-inline: 6px; font-size: 11.5px }
 }
 @media (max-width:950px) {
   .toolbar { height: auto; flex-wrap: wrap; gap: 4px 8px; padding-block: 6px }
@@ -307,6 +380,10 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   .metric strong { font-size: 15px }
 }
 @media (max-width:760px) {
+  .tabs { scrollbar-width: thin }
+  #tx-indicator:not(.active) span { display: none }
+  #tx-indicator { padding-inline: 4px }
+  .dump { font-size: 12px }
   aside { position: absolute; inset: 0 auto 0 0; z-index: 10; width: min(260px,80vw); border-right: 1px solid var(--line); box-shadow: var(--shade) }
   #v-split { display: none }
   .tabs { gap: 0; padding-inline: 0 }
@@ -319,6 +396,15 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   .logo { width: 23px; height: 23px }
 }
 @media (max-width:530px) {
+  #tx-indicator span { display: none }
+  #page-body .metric { flex-basis: 33.33%; padding-inline: 9px }
+  #wal .metric { flex-basis: 50% }
+  #wal button[data-tx] { padding-inline: 5px; font-size: 11px }
+  #wal button[data-tx] i { display: none }
+  #db-uuid { font-size: 10px }
+  .dump { font-size: 11px }
+  .dump-line { column-gap: 1.6ch; padding-inline: 9px }
+  #page-form .muted { display: none }
   .toolbar { padding-inline: 6px }
   .actions { gap: 1px; overflow-x: auto; scrollbar-width: none }
   .actions button { gap: 4px; font-size: 11px; padding-inline: 5px }

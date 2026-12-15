@@ -1,0 +1,148 @@
+//! Decode the current page image for Studio without admitting it to the LRU.
+use crate::btree::INLINE_LIMIT;
+use crate::storage::{BufferPool, Page, PageId, PAGE_SIZE};
+use anyhow::{bail, ensure, Result};
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub(super) struct PageView {
+    id: PageId,
+    kind: &'static str,
+    entries: usize,
+    next: Option<u32>,
+    used: usize,
+    free: usize,
+    dirty: bool,
+    page_lsn: Option<u64>,
+    bytes: Vec<u8>,
+    fields: Vec<Field>,
+}
+
+#[derive(Serialize)]
+struct Field {
+    start: usize,
+    end: usize,
+    kind: &'static str,
+    label: String,
+}
+
+struct Layout<'a> {
+    page: &'a Page,
+    pos: usize,
+    fields: Vec<Field>,
+}
+
+impl Layout<'_> {
+    //Ranges are adjacent and half-open. Validate every length before slicing.
+    fn field(&mut self, n: usize, kind: &'static str, label: impl Into<String>) -> Result<()> {
+        ensure!(
+            n <= PAGE_SIZE - self.pos,
+            "field exceeds page at byte {}",
+            self.pos
+        );
+        if n > 0 {
+            self.fields.push(Field {
+                start: self.pos,
+                end: self.pos + n,
+                kind,
+                label: label.into(),
+            });
+            self.pos += n;
+        }
+        Ok(())
+    }
+
+    fn word(&mut self, kind: &'static str, label: &str) -> Result<u32> {
+        let start = self.pos;
+        self.field(4, kind, label)?;
+        Ok(u32::from_le_bytes(self.page[start..self.pos].try_into()?))
+    }
+
+    fn decode(&mut self, id: PageId) -> Result<(&'static str, usize, u32)> {
+        if id.0 == 0 {
+            for (n, name) in [
+                (8, "Signature"),
+                (4, "Format version"),
+                (4, "Page size"),
+                (4, "Catalog root"),
+                (4, "Page count"),
+                (4, "Free list head"),
+                (16, "Database UUID"),
+                (8, "Checkpoint LSN"),
+                (4, "Header CRC32"),
+            ] {
+                self.field(n, "header", name)?;
+            }
+            return Ok(("Header", 0, 0));
+        }
+        self.field(4, "header", "Page signature")?;
+        let tag = &self.page[..4];
+        match tag {
+            b"FREE" => Ok(("Free", 0, self.word("header", "Next free page")?)),
+            b"CAT1" => {
+                let next = self.word("header", "Next catalog page")?;
+                let len = self.word("length", "Catalog fragment length")?;
+                self.field(len as usize, "data", "Catalog fragment")?;
+                Ok(("Catalog", 1, next))
+            }
+            b"BPL1" | b"BPI1" | b"BPO1" => {
+                let count = u16::from_le_bytes(self.page[4..6].try_into()?) as usize;
+                if tag == b"BPO1" {
+                    self.field(2, "length", "Overflow fragment length")?;
+                } else {
+                    self.field(2, "header", "Key count")?;
+                }
+                self.field(2, "header", "Flags")?;
+                if tag == b"BPI1" {
+                    self.field(4, "header", "Leftmost child")?;
+                    for i in 0..count {
+                        self.field(8, "key", format!("Separator {i}"))?;
+                        self.field(4, "data", "Right child")?;
+                    }
+                    return Ok(("Internal", count, 0));
+                }
+                let next = self.word("header", "Next page")?;
+                if tag == b"BPO1" {
+                    self.field(count, "data", "Overflow fragment")?;
+                    return Ok(("Overflow", 1, next));
+                }
+                for i in 0..count {
+                    self.field(8, "key", format!("Primary key {i}"))?;
+                    let n = self.word("length", "Record length")? as usize;
+                    if n > INLINE_LIMIT {
+                        self.field(4, "data", "First overflow page")?;
+                    } else {
+                        self.field(n, "data", "Record body")?;
+                    }
+                }
+                Ok(("Leaf", count, next))
+            }
+            _ => bail!("unknown signature on page {}", id.0),
+        }
+    }
+}
+
+pub(super) fn inspect(pool: &mut BufferPool, id: PageId) -> Result<PageView> {
+    let bytes = pool.peek(id)?;
+    let mut layout = Layout {
+        page: &bytes,
+        pos: 0,
+        fields: Vec::new(),
+    };
+    let (kind, entries, link) = layout.decode(id)?;
+    let used = layout.pos;
+    let free = PAGE_SIZE - used;
+    layout.field(free, "free", "Unused bytes")?;
+    Ok(PageView {
+        id,
+        kind,
+        entries,
+        next: (link != 0).then_some(link),
+        used,
+        free,
+        dirty: pool.is_dirty(id),
+        page_lsn: pool.page_lsn(id),
+        bytes: bytes.to_vec(),
+        fields: layout.fields,
+    })
+}

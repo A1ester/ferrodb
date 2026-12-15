@@ -45,6 +45,9 @@ const icons = {
   column: 'M6 4h12v16H6zM6 9h12',
   key: 'M12 8a5 5 0 1 0 10 0a5 5 0 1 0-10 0M14 12 4 22m2-2-3-3m7-1-3-3',
   document: 'M5 3h9l5 5v13H5zM13 3v6h6M9 13h6m-6 4h4',
+  page: 'M3 3h18v18H3zM3 8h18M8 8v13M12 12h5m-5 4h5',
+  log: 'M4 3h16v18H4zM8 8h1m3 0h4m-8 4h1m3 0h4m-8 4h1m3 0h4',
+  undo: 'M9 5 3 11l6 6M4 11h10a6 6 0 0 1 6 6v2',
   error: 'M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 7v6m0 4v.1'
 };
 function drawIcon(target, name) {
@@ -145,15 +148,32 @@ for (const horizontal of [true, false]) {
 
 let tables = [], current = '', view = 'grid', running = false;
 let results = [], result, failure, page = 0, filtered = [], filteredText = '';
-let recent = [], dbPath = '';
+let recent = [], dbPath = '', defaultOrder;
 const sql = $('sql');
 const tableByName = name => tables.find(t => t.name.toLowerCase() === name.toLowerCase());
 const previewSql = name => 'SELECT *\nFROM ' + name + '\nORDER BY ' + tableByName(name).columns.find(c => c.primary).name + '\nLIMIT 100;';
 
+//A reload retains the transaction owner, but independent windows use separate sessions.
+function sessionId() {
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('');
+  try {
+    const previous = sessionStorage.getItem('ferro.session');
+    if (previous && performance.getEntriesByType('navigation')[0]?.type === 'reload') return previous;
+    sessionStorage.setItem('ferro.session', id);
+  } catch { /* Storage can be disabled. */ }
+  return id;
+}
+const session = sessionId();
 async function api(endpoint, body) {
-  const options = body === undefined ? {} : {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
-  };
+  const options = {headers: {'X-Ferro-Session': session}};
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/json';
+    if (wal?.state === 'active' && wal.owned && endpoint !== 'benchmark') {
+      options.headers['X-Ferro-Tx'] = String(wal.tx_id);
+    }
+    options.body = JSON.stringify(body);
+  }
   let response;
   try { response = await fetch('/api/' + endpoint, {...options, cache: 'no-store'}); }
   catch {
@@ -178,7 +198,7 @@ function connection(online) {
 }
 
 //The textarea handles selection, IME and accessibility. The layer beneath it only paints tokens.
-const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|SHOW|DESCRIBE|EXPLAIN|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|ORDER|BY|ASC|DESC|LIMIT|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
+const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|SHOW|DESCRIBE|EXPLAIN|ANALYZE|BEGIN|TRANSACTION|COMMIT|ROLLBACK|CHECKPOINT|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|ORDER|BY|ASC|DESC|LIMIT|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
 let line = 0;
 function position() {
   const before = sql.value.slice(0, sql.selectionDirection === 'backward' ? sql.selectionStart : sql.selectionEnd);
@@ -227,12 +247,12 @@ new ResizeObserver(scrollEditor).observe(sql);
 document.addEventListener('keydown', event => {
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !event.isComposing) {
     event.preventDefault();
-    run(event.shiftKey);
+    run(event.altKey ? 'analyze' : event.shiftKey);
   }
 });
 
 let serial = 1, docId = 1;
-const docs = new Map([[docId, sql.value]]);
+const docs = new Map([[docId, {text: sql.value}]]);
 function setSql(text, focus = true) {
   sql.value = text;
   sql.scrollTop = sql.scrollLeft = 0;
@@ -255,19 +275,34 @@ function drawDocs() {
   $('documents').querySelector('.open')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 function switchDoc(id) {
-  if (docs.has(docId)) docs.set(docId, sql.value);
+  if (id === docId) return;
+  if (docs.has(docId)) {
+    Object.assign(docs.get(docId), {
+      text: sql.value, results, failure, index: results.indexOf(result), view,
+      filter: $('find').value, page, table: current
+    });
+  }
   docId = id;
-  setSql(docs.get(id));
+  const doc = docs.get(id);
+  setSql(doc.text);
   drawDocs();
+  restoreOutput(doc);
 }
 function newDoc(query) {
-  docs.set(++serial, query);
+  docs.set(++serial, {text: query, table: current});
   switchDoc(serial);
 }
 $('new').onclick = () => newDoc('');
-function useTemplate(kind) {
+async function useTemplate(kind) {
   const table = tableByName(current);
-  const values = table?.columns.map(col => String(col.kind).toUpperCase() === 'TEXT' ? "'text'" : col.primary ? table.rows + 1 : 0);
+  let key;
+  if (kind === 'insert' && table) {
+    const target = docId;
+    try { key = (await api('next-key?table=' + encodeURIComponent(table.name))).key; }
+    catch (err) { return notify(err.message, true); }
+    if (target !== docId || current !== table.name) return;
+  }
+  const values = table?.columns.map(col => String(col.kind).toUpperCase() === 'TEXT' ? "'text'" : col.primary ? key : 0);
   const templates = {
     select: table ? previewSql(table.name) : 'SELECT * FROM items LIMIT 100;',
     create: 'CREATE TABLE items (\n    id INT PRIMARY KEY,\n    name TEXT,\n    price FLOAT\n);',
@@ -316,6 +351,7 @@ const expanded = new Set();
 function selectTable(name) {
   current = name || '';
   $('table-select').value = current;
+  $('order').textContent = 'B+ tree order ' + (tableByName(current)?.order ?? defaultOrder);
   drawTables();
 }
 function drawTables() {
@@ -368,14 +404,14 @@ function drawTables() {
   }
 }
 $('filter').oninput = drawTables;
-async function status(preferred) {
+async function status(preferred, refreshTree = true) {
   const info = await api('status');
   const filename = info.path.split(/[\\/]/).at(-1);
   connection(true);
   $('path').textContent = info.display_path || info.path;
   $('path').title = info.path;
   $('file-size').textContent = info.size >= 1048576 ? number(info.size / 1048576) + ' MiB' : number(info.size / 1024) + ' KiB';
-  $('order').textContent = 'B+ tree order ' + info.order;
+  defaultOrder = info.order;
   $('dbname').textContent = filename;
   document.title = filename + ' · FerroDB';
   const first = dbPath !== info.path;
@@ -390,7 +426,7 @@ async function status(preferred) {
   if (selected && (first || preferred)) expanded.add(selected.name);
   selectTable(selected?.name);
   if (first && selected && sql.value === 'SHOW TABLES;') setSql(previewSql(selected.name), false);
-  if (view === 'tree') loadTree();
+  if (refreshTree && view === 'tree') loadTree();
 }
 $('refresh').onclick = async () => {
   try {
@@ -408,6 +444,8 @@ function tab(id) {
     if (active) button.scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
   if (id === 'tree') loadTree();
+  if (id === 'page') inspectPage(inspected);
+  if (id === 'wal') readWal();
   if (id === 'buffer') {
     if (lastPool) renderBuffer(lastPool);
     poll();
@@ -420,71 +458,94 @@ $('monitor').onclick = () => {
 };
 function busy(value) {
   running = value;
-  for (const id of ['run','explain','sample','refresh']) $(id).disabled = value;
+  for (const id of ['run','explain','analyze','sample','refresh']) $(id).disabled = value;
+  updateControls();
 }
 async function run(explain = false, sample = false) {
   if (running) return;
   const selected = sql.value.slice(sql.selectionStart, sql.selectionEnd).trim();
   let statement = selected || sql.value.trim();
-  if (sample) statement = 'SELECT *\nFROM orders\nORDER BY id;';
+  if (sample) {
+    statement = 'SELECT *\nFROM orders\nORDER BY id;';
+    if (sql.value.trim() && sql.value.trim() !== 'SHOW TABLES;' && sql.value !== statement) newDoc(statement);
+    else setSql(statement, false);
+    $('filter').value = '';
+  }
   if (!statement) return notify('Enter a SQL statement first.', true);
   //Explain exactly one SELECT, ignoring semicolons in strings and comments.
   if (explain) {
     const structure = statement.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:[^']|'')*'/g, token =>
       token.startsWith("'") ? "''" : ' ').trim().replace(/;$/, '');
-    if (!/^(?:EXPLAIN\s+)?SELECT\b/i.test(structure) || structure.includes(';')) {
+    if (!/^(?:EXPLAIN\s+(?:ANALYZE\s+)?)?SELECT\b/i.test(structure) || structure.includes(';')) {
       return notify('Highlight one SELECT statement to explain.', true);
     }
-    if (!/^EXPLAIN\b/i.test(structure)) statement = 'EXPLAIN ' + statement;
+    if (!/^EXPLAIN\b/i.test(structure)) {
+      statement = (explain === 'analyze' ? 'EXPLAIN ANALYZE ' : 'EXPLAIN ') + statement;
+    } else if (explain === 'analyze' && !/^EXPLAIN\s+ANALYZE\b/i.test(structure)) {
+      statement = statement.replace(/^((?:\s|--[^\n]*|\/\*[\s\S]*?\*\/)*)EXPLAIN\b/i, '$1EXPLAIN ANALYZE');
+    }
   }
+  //Bind the response to the document that initiated the request, even if focus changes.
+  const target = docs.get(docId);
+  const previous = view;
   busy(true);
   activity(sample ? 'Loading sample…' : 'Running…', 'history');
-  failure = null;
+  let output, error;
   try {
-    const output = await api(sample ? 'sample' : 'query', sample ? {} : {sql: statement});
-    results = output.results;
-    if (!results.length) throw new Error('No SQL statement returned a result.');
-    if (sample) {
-      if (sql.value.trim() && sql.value.trim() !== 'SHOW TABLES;' && sql.value !== statement) newDoc(statement);
-      else setSql(statement, false);
-      $('filter').value = '';
-    }
+    output = (await api(sample ? 'sample' : 'query', sample ? {} : {sql: statement})).results;
+    if (!output.length) throw new Error('No SQL statement returned a result.');
     remember(statement);
-    $('result-select').replaceChildren(...results.map((r,i) => new Option('Result ' + (i + 1) + ' · ' + r.plan, i)));
-    const requested = results.at(-1).table;
-    const next = explain || /^EXPLAIN\b/i.test(statement) ? 'plan' : view === 'tree' && requested && !sample ? 'tree' : 'grid';
-    try { await status(sample ? 'orders' : requested); }
-    catch (err) { notify('Query completed. Schema refresh failed: ' + err.message, true); }
-    chooseResult(results.length - 1);
-    if (view !== next) tab(next);
-    if (next === 'tree') notify('Query completed · ' + plural(result.affected, 'row') + ' affected');
   } catch (err) {
-    results = [];
-    result = null;
-    failure = err.message;
-    $('stats').replaceChildren();
-    activity('Query failed', 'error');
-    tab('grid');
-    drawGrid();
-    drawPlan();
-    //A successful prefix of a batch is visible even on a later runtime error.
-    try { await status(); } catch { connection(false); }
-  } finally { busy(false); poll(); }
+    output = [];
+    error = err.message;
+  }
+  const last = output.at(-1);
+  const plan = last?.kind === 'explain' || last?.kind === 'analyze';
+  const next = plan ? 'plan' : previous === 'tree' && last?.table && !sample ? 'tree' : 'grid';
+  //Refresh even after failure. An earlier implicit statement could have committed.
+  try { await status(target === docs.get(docId) ? last?.table : current, target !== docs.get(docId)); }
+  catch (err) { notify('Schema refresh failed. ' + err.message, true); }
+  Object.assign(target, {results: output, failure: error, index: output.length - 1, view: next,
+    table: last?.table, filter: '', page: 0});
+  await readWal();
+  busy(false);
+  if (target === docs.get(docId)) {
+    restoreOutput(target);
+    if (next === 'tree' && last.kind === 'command') notify('Query completed · ' + plural(last.affected, 'row') + ' affected');
+  }
+  poll();
 }
 $('run').onclick = () => run();
 $('explain').onclick = () => run(true);
+$('analyze').onclick = () => run('analyze');
 $('sample').onclick = () => run(false, true);
+
+function restoreOutput(doc) {
+  results = doc.results || [];
+  failure = doc.failure;
+  if (doc.table && tableByName(doc.table)) selectTable(tableByName(doc.table).name);
+  $('result-select').replaceChildren(...results.map((r,i) => new Option('Result ' + (i + 1) + ' · ' + r.plan, i)));
+  if (results.length) {
+    chooseResult(doc.index, doc);
+  } else {
+    result = null;
+    $('stats').replaceChildren();
+    activity(failure ? 'Query failed' : 'Ready', failure ? 'error' : 'check');
+    drawGrid();
+    drawPlan();
+  }
+  tab(doc.view || 'grid');
+}
 
 function badge(plan) {
   return element('span', 'badge' + (plan === 'INDEX_SCAN' ? ' index' : ''), plan);
 }
-function chooseResult(index) {
+function chooseResult(index, saved) {
   result = results[index];
   $('result-select').value = index;
   if (result.table && tableByName(result.table)) selectTable(tableByName(result.table).name);
-  $('find').value = filteredText = '';
-  page = 0;
-  filtered = result.rows;
+  $('find').value = saved?.filter || '';
+  filterRows(saved?.page || 0);
   activity('Success');
   $('stats').replaceChildren(
     badge(result.plan), element('span', '', micros(result.elapsed_ms === undefined ? result.elapsed_us : result.elapsed_ms * 1000)),
@@ -577,10 +638,13 @@ function drawGrid() {
 }
 $('prev').onclick = () => { page--; drawGrid(); };
 $('next').onclick = () => { page++; drawGrid(); };
-$('find').oninput = event => {
-  filteredText = event.target.value.toLowerCase();
+function filterRows(number) {
+  filteredText = $('find').value.toLowerCase();
   filtered = filteredText ? result.rows.filter(row => row.some(value => String(value).toLowerCase().includes(filteredText))) : result.rows;
-  page = 0;
+  page = number;
+}
+$('find').oninput = () => {
+  filterRows(0);
   drawGrid();
 };
 $('copy').onclick = async () => {
@@ -605,24 +669,48 @@ function metrics(values) {
 function drawPlan() {
   const pane = $('plan');
   if (!result) return empty(pane, 'flow', 'No execution plan', 'Run a query or choose Explain to see the scan method and estimated cost.');
+  const analyze = result.kind === 'analyze';
+  const explain = result.kind === 'explain';
   const trace = element('div', 'trace');
   trace.append(icon('db'), element('span', 'plan-name', result.table || 'Catalog'), icon('arrow'), badge(result.plan));
   const method = result.plan === 'INDEX_SCAN' ? 'Primary key lookup or range scan' :
     result.plan === 'SEQ_SCAN' ? 'Sequential scan of table rows' : 'Direct operation';
-  trace.append(element('span', 'muted', method));
+  trace.append(element('span', 'muted', method), element('span', 'push'));
+  if (explain || result.kind === 'query') trace.append(button('Explain Analyze', 'run', () => run('analyze')));
+  if (analyze) trace.append(element('span', 'badge index', 'ANALYZE'));
+  const measured = n => explain || n == null ? '—' : number(n);
   pane.replaceChildren(trace, metrics([
-    ['Estimated cost',number(result.estimated_cost)],['Rows scanned',number(result.scanned_rows)],
-    ['Page reads',number(result.page_reads)],['Elapsed',micros(result.elapsed_us)]
+    ['Estimated cost', number(result.estimated_cost)], ['Rows scanned', measured(result.scanned_rows)],
+    ['Page reads', measured(result.page_reads)], [explain ? 'Planning' : 'Elapsed', micros(result.elapsed_ms * 1000)]
   ]));
   const grid = element('table');
   const body = grid.createTBody();
-  const details = result.columns.some(c => /estimated|plan|cost/i.test(c)) && result.rows.length === 1
-    ? result.columns.map((c,i) => [c, result.rows[0][i]])
-    : [['Output', plural(result.rows.length, 'row')], ['Columns', result.columns.join(', ') || '—']];
-  for (const [label, value] of details) {
-    const row = body.insertRow();
-    row.insertCell().textContent = label;
-    row.insertCell().textContent = value;
+  if (result.operator) {
+    grid.className = 'operators';
+    const head = grid.createTHead().insertRow();
+    for (const name of ['Operator', 'Est. rows', 'Actual rows', 'Page visits', 'Elapsed']) head.append(element('th','',name));
+    function render(op, depth) {
+      const row = body.insertRow();
+      const cell = row.insertCell();
+      cell.style.paddingLeft = (12 + depth * 19) + 'px';
+      if (depth) cell.append(element('span','muted','└ '));
+      cell.append(op.name);
+      row.insertCell().textContent = number(op.estimated_rows);
+      row.insertCell().textContent = measured(op.actual_rows);
+      row.insertCell().textContent = measured(op.pages);
+      row.insertCell().textContent = explain || op.elapsed_us == null ? '—' : micros(op.elapsed_us);
+      for (const child of op.children) render(child, depth + 1);
+    }
+    render(result.operator, 0);
+  } else {
+    const details = (explain || analyze) && result.rows.length === 1
+      ? result.columns.map((c,i) => [c, result.rows[0][i]])
+      : [['Output', plural(result.rows.length, 'row')], ['Columns', result.columns.join(', ') || '—']];
+    for (const [label,value] of details) {
+      const row = body.insertRow();
+      row.insertCell().textContent = label;
+      row.insertCell().textContent = value;
+    }
   }
   pane.append(grid);
 }
@@ -631,6 +719,7 @@ function drawPlan() {
 //Lay out child subtrees before centering each parent above its descendants.
 let graph, treeVersion = 0, panning, pendingFrame;
 let tx = 0, ty = 0, zoom = 1, fitted = true;
+let graphTable, located, visited = new Set(), previousPage = new Map();
 function layout(data) {
   const nodes = new Map();
   const gap = 38;
@@ -663,6 +752,7 @@ function drawGraph() {
   const host = $('canvas');
   const w = host.clientWidth, h = host.clientHeight;
   const links = document.createDocumentFragment();
+  const highlights = document.createDocumentFragment();
   const shapes = document.createDocumentFragment();
   const showText = zoom > .12 || graph.nodes.size < 1200;
   for (const node of graph.nodes.values()) {
@@ -671,14 +761,20 @@ function drawGraph() {
     if (tx + zoom * (x + node.span / 2 + 40) < 0 || tx + zoom * (x - node.span / 2 - 40) > w) continue;
     if (ty + zoom * (y + 106) < 0 || ty + zoom * (y - 22) > h) continue;
     for (const child of node.children) {
-      links.append(vector('path', {d: 'M' + x + ' ' + (y+32) + 'V' + (y+59) + 'H' + child.x + 'V' + (child.y-19)}));
+      const hit = previousPage.get(child.id) === node.id;
+      (hit ? highlights : links).append(vector('path', {class: hit ? 'visited' : '', d: 'M' + x + ' ' + (y+32) + 'V' + (y+59) + 'H' + child.x + 'V' + (child.y-19)}));
     }
     if (node.next != null) {
       const target = graph.nodes.get(node.next);
-      if (target) links.append(vector('path', {class: 'link', d: 'M' + (right+2) + ' ' + (y+16) + 'H' + (target.x-target.width/2-3)}));
+      if (target) {
+        const hit = previousPage.get(target.id) === node.id;
+        links.append(vector('path', {class: hit ? 'link visited' : 'link', d: 'M' + (right+2) + ' ' + (y+16) + 'H' + (target.x-target.width/2-3)}));
+      }
     }
     if (tx + zoom * right < 0 || tx + zoom * left > w) continue;
-    const g = vector('g', {'data-page': node.id});
+    const g = vector('g', {'data-page': node.id, role:'button', tabindex:0, 'aria-label':'Inspect page ' + node.id});
+    if (visited.has(node.id)) g.classList.add('visited');
+    if (node.id === located) g.classList.add('located');
     g.append(vector('title', {}, 'Page ' + node.id + ' · ' + cells.join(', ')),
       vector('rect', {x: left, y, width, height: 32, rx: 5, class: node.leaf ? 'leaf' : 'internal'}));
     if (showText) {
@@ -693,7 +789,7 @@ function drawGraph() {
     shapes.append(g);
   }
   $('topology').setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + zoom + ')');
-  $('topology').replaceChildren(links, shapes);
+  $('topology').replaceChildren(links, highlights, shapes);
   $('zoom').textContent = number(+(zoom * 100).toFixed(1)) + '%';
 }
 function redraw() {
@@ -714,20 +810,65 @@ async function loadTree() {
   const name = current;
   $('tree-empty').replaceChildren();
   $('tree-info').textContent = '';
-  $('topology').replaceChildren();
-  graph = null;
+  const preserve = graphTable === name && graph;
+  if (!preserve) {
+    $('topology').replaceChildren();
+    graph = located = null;
+    $('locate-key').value = '';
+  }
+  $('visit-count').hidden = true;
   if (!name) return empty($('tree-empty'),'tree','No indexes yet','Create a table to inspect its primary key.');
   try {
-    const data = await api('tree?table=' + encodeURIComponent(name));
-    if (version !== treeVersion) return;
+    const data = await api('btree/' + encodeURIComponent(name));
+    if (version !== treeVersion || view !== 'tree' || name !== current) return;
     graph = layout(data);
+    graphTable = name;
+    const trace = ['query','analyze'].includes(result?.kind) && result.table && tableByName(result.table)?.name === name;
+    //The server emits first visits in order. Highlight consecutive tree pages only.
+    const route = trace ? result.visited_pages.filter(id => graph.nodes.has(id)) : [];
+    visited = new Set(route);
+    previousPage = new Map(route.map((id,i) => [id,route[i-1]]));
+    $('visit-count').textContent = plural(visited.size, 'page') + ' visited';
+    $('visit-count').hidden = !visited.size;
+    $('visit-count').title = 'First visits in query order · ' + route.slice(0,40).map(id => 'P' + id).join(' → ') + (route.length > 40 ? ' …' : '');
     $('tree-info').textContent = plural(data.levels.length,'level') + ' · ' + plural(graph.nodes.size,'page');
-    fitTree();
-    poll();
+    if (preserve) {
+      fitted = false;
+      redraw();
+    } else fitTree();
   } catch (err) {
-    if (version === treeVersion) empty($('tree-empty'),'error','Cannot inspect tree',err.message);
+    if (version !== treeVersion) return;
+    graph = null;
+    $('topology').replaceChildren();
+    empty($('tree-empty'),'error','Cannot inspect tree',err.message);
   }
 }
+$('locate').onsubmit = event => {
+  event.preventDefault();
+  if (!graph) return;
+  const input = $('locate-key').value.trim();
+  const pageId = input.match(/^P(\d+)$/i);
+  if (!pageId && !/^[+-]?\d{1,19}$/.test(input)) return notify('Enter an integer key or a page ID such as P12.', true);
+  const key = pageId ? null : String(BigInt(input));
+  const node = pageId ? graph.nodes.get(Number(pageId[1])) :
+    Array.from(graph.nodes.values()).find(item => item.leaf && item.cells.includes(key));
+  located = node?.id;
+  if (!node) {
+    redraw();
+    return notify('No matching ' + (pageId ? 'page' : 'key') + ' in ' + current + '.', true);
+  }
+  let x = node.x;
+  if (key !== null) {
+    const i = node.cells.indexOf(key);
+    x += node.widths.slice(0,i).reduce((a,b) => a+b, 0) + (node.widths[i] - node.width)/2;
+  }
+  zoom = Math.max(zoom, 1.15);
+  tx = $('canvas').clientWidth / 2 - x * zoom;
+  ty = $('canvas').clientHeight / 2 - (node.y + 16) * zoom;
+  fitted = false;
+  redraw();
+};
+$('locate-key').oninput = () => { located = null; redraw(); };
 function scale(factor, x = $('canvas').clientWidth/2, y = $('canvas').clientHeight/2) {
   if (!graph) return;
   const next = Math.max(.00001, Math.min(5, zoom * factor));
@@ -748,18 +889,203 @@ $('graph').onwheel = event => {
   scale(event.deltaY < 0 ? 1.15 : 1/1.15, event.clientX-left, event.clientY-top);
 };
 $('graph').onpointerdown = event => {
+  if (event.button !== 0) return;
   $('graph').setPointerCapture(event.pointerId);
-  panning = {x: event.clientX - tx, y: event.clientY - ty};
+  panning = {x: event.clientX - tx, y: event.clientY - ty, id: event.target.closest('[data-page]')?.dataset.page};
 };
 $('graph').onpointermove = event => {
   if (!panning) return;
+  if (!panning.dragged && Math.hypot(event.clientX-panning.x-tx, event.clientY-panning.y-ty) < 4) return;
+  panning.dragged = true;
   tx = event.clientX - panning.x;
   ty = event.clientY - panning.y;
   fitted = false;
   redraw();
 };
+$('graph').onpointerup = () => {
+  if (panning?.id && !panning.dragged) openPage(Number(panning.id));
+  panning = null;
+};
+$('graph').onkeydown = event => {
+  if (event.key === 'Enter' && event.target.dataset.page) openPage(Number(event.target.dataset.page));
+};
 $('graph').onlostpointercapture = () => panning = null;
 new ResizeObserver(() => fitted ? fitTree() : redraw()).observe($('canvas'));
+
+//Page inspection reads the newest page image without touching the LRU.
+let inspected = 0, pageVersion = 0;
+const hex = (n, size = 2) => n.toString(16).toUpperCase().padStart(size, '0');
+function openPage(id) {
+  inspected = id;
+  tab('page');
+}
+$('page-form').onsubmit = event => {
+  event.preventDefault();
+  openPage($('page-id').valueAsNumber);
+};
+$('page-refresh').onclick = () => inspectPage(inspected);
+$('page-prev').onclick = () => openPage(inspected - 1);
+$('page-next').onclick = () => openPage(inspected + 1);
+async function inspectPage(id) {
+  const version = ++pageVersion;
+  $('page-id').value = id;
+  $('page-prev').disabled = !id;
+  $('page-next').disabled = id === 4294967295;
+  const host = $('page-body');
+  $('page-kind').textContent = '';
+  $('page-state').hidden = true;
+  host.replaceChildren();
+  try {
+    const data = await api('page/' + id);
+    if (version !== pageVersion) return;
+    $('page-kind').textContent = data.kind;
+    $('page-state').hidden = false;
+    $('page-state').textContent = data.dirty ? 'Dirty' : 'Clean';
+    $('page-state').className = 'badge ' + (data.dirty ? 'pending' : 'index');
+    const stats = metrics([
+      ['Page ID', 'P' + data.id], ['Entries', number(data.entries)], ['Next page', data.next ? 'P' + data.next : '—'],
+      ['Used bytes', number(data.used)], ['Free bytes', number(data.free)], ['Page LSN', data.page_lsn ?? (data.dirty ? 'Pending' : 'Checkpointed')]
+    ]);
+    const legend = element('div','row byte-legend');
+    for (const [kind, label] of Object.entries({header:'Header',key:'Key',length:'Length',data:'Payload',free:'Free'})) {
+      legend.append(element('span', 'byte-' + kind, label));
+    }
+    host.append(stats, legend, hexDump(data));
+    host.scrollTop = host.scrollLeft = 0;
+  } catch (err) {
+    if (version === pageVersion) empty(host,'error','Cannot inspect P' + id,err.message);
+  }
+}
+function hexDump({bytes, fields}) {
+  const layout = new Array(bytes.length);
+  for (const field of fields) layout.fill(field, field.start, field.end);
+  const dump = element('div', 'dump');
+  const header = element('div', 'dump-line dump-head');
+  const columns = Array.from({length:16}, (_,i) => hex(i)).join(' ');
+  header.append(element('span','','Offset'), element('span','',columns), element('span','','ASCII'));
+  dump.append(header);
+  for (let offset = 0; offset < bytes.length; offset += 16) {
+    const line = element('div', 'dump-line');
+    const binary = element('span'), ascii = element('span');
+    line.append(element('span','address','0x' + hex(offset,4)), binary, ascii);
+    const end = Math.min(bytes.length, offset + 16);
+    for (let i = offset; i < end;) {
+      const field = layout[i];
+      let j = i + 1;
+      while (j < end && layout[j] === field) j++;
+      const part = bytes.slice(i,j);
+      const cls = 'byte-' + (field?.kind || 'data');
+      const pair = [element('span',cls,part.map(b => hex(b)).join(' ')),
+        element('span',cls,part.map(b => b >= 32 && b < 127 ? String.fromCharCode(b) : '·').join(''))];
+      for (const span of pair) {
+        span.title = (field?.label || 'Payload') + ' · 0x' + hex(field?.start ?? i, 4) + '–0x' + hex((field?.end ?? j)-1, 4);
+        span.onmouseenter = () => pair.forEach(item => item.classList.add('marked'));
+        span.onmouseleave = () => pair.forEach(item => item.classList.remove('marked'));
+      }
+      if (i > offset) binary.append(' ');
+      binary.append(pair[0]);
+      ascii.append(pair[1]);
+      i = j;
+    }
+    dump.append(line);
+  }
+  return dump;
+}
+
+//The WAL panel and the editor share a single explicit transaction per session.
+let wal, walVersion = 0;
+$('tx-indicator').onclick = () => tab('wal');
+$('wal-refresh').onclick = readWal;
+for (const control of all('[data-tx]')) control.onclick = () => transact(control.dataset.tx);
+function updateControls() {
+  const idle = wal?.state === 'idle';
+  const active = wal?.state === 'active' && wal.owned;
+  for (const button of all('[data-tx]')) {
+    const outside = button.dataset.tx === 'begin' || button.dataset.tx === 'checkpoint';
+    button.disabled = running || !(outside ? idle : active);
+  }
+  $('flush').disabled = running || !idle;
+}
+async function readWal() {
+  const version = ++walVersion;
+  try {
+    const data = await api('wal');
+    if (version !== walVersion) return;
+    const ended = wal?.state === 'active' && data.tx_id !== wal.tx_id;
+    if (ended && wal.owned && !running) notify('The transaction ended outside the editor. Check its WAL events before writing.', true);
+    renderWal(data);
+    if (ended && !running && data.state === 'idle') {
+      try { await status(); } catch (err) { notify(err.message, true); }
+    }
+  } catch (err) {
+    if (version !== walVersion) return;
+    $('tx-state').textContent = 'Unavailable';
+    $('tx-id').textContent = '';
+    $('wal-summary').replaceChildren();
+    $('wal-log').replaceChildren(element('div', 'no-objects error', err.message));
+    $('tx-indicator').lastElementChild.textContent = 'WAL unavailable';
+    for (const control of all('[data-tx]')) control.disabled = true;
+  }
+}
+async function transact(action) {
+  if (running) return;
+  busy(true);
+  walVersion++;
+  try {
+    const data = await api('transaction', {action});
+    renderWal(data);
+    notify({begin:'Transaction started',commit:'Transaction committed',rollback:'Transaction rolled back',
+      checkpoint:'Checkpoint complete'}[action]);
+    try { await status(); }
+    catch (err) { notify('Schema refresh failed. ' + err.message, true); }
+    if (view === 'page') inspectPage(inspected);
+  } catch (err) {
+    notify(err.message, true);
+    await readWal();
+  } finally {
+    busy(false);
+    poll();
+  }
+}
+function renderWal(data) {
+  wal = data;
+  updateControls();
+  const active = wal.state === 'active';
+  const external = active && !wal.owned;
+  const state = $('tx-state');
+  state.textContent = wal.state.toUpperCase();
+  state.className = 'badge ' + (active ? 'pending' : wal.state === 'idle' ? 'index' : 'faulted');
+  const text = active ? 'TX ' + wal.tx_id + (external ? ' · Other session' : '') : '';
+  $('tx-id').textContent = text;
+  const indicator = $('tx-indicator');
+  indicator.className = wal.state;
+  indicator.lastElementChild.textContent = text || (wal.state === 'faulted' ? 'Faulted' : 'Transactions');
+  if (view !== 'wal') return;
+  $('db-uuid').textContent = 'UUID  ' + wal.db_uuid;
+  const stats = metrics([
+    ['Current LSN', wal.lsn], ['Checkpoint LSN', wal.checkpoint_lsn],
+    ['WAL size', number(wal.wal_bytes) + ' B'], ['Transaction ID', wal.tx_id ?? '—']
+  ]);
+  $('wal-summary').replaceChildren(stats);
+  if (wal.state === 'faulted') $('wal-summary').append(element('div','log-warning',
+    (wal.fault || 'Database faulted.') + ' Stop writing and reopen the database to recover.'));
+  const host = $('wal-log');
+  if (!wal.events.length) return empty(host, 'log', 'No WAL events', 'Begin a transaction or write data to inspect recent log records.');
+  const timeline = element('table');
+  const head = timeline.createTHead().insertRow();
+  for (const title of ['LSN ↓', 'Record', 'Transaction ID', 'Page ID']) head.append(element('th','',title));
+  const body = timeline.createTBody();
+  for (const event of wal.events.slice().reverse()) {
+    const row = body.insertRow();
+    row.insertCell().textContent = event.lsn;
+    row.insertCell().append(element('span','event ' + event.kind.toLowerCase(),event.kind));
+    row.insertCell().textContent = event.tx_id || '—';
+    const page = row.insertCell();
+    if (event.page_id == null) page.textContent = '—';
+    else page.append(button('P' + event.page_id,'page',() => openPage(event.page_id)));
+  }
+  host.replaceChildren(timeline);
+}
 
 //Polling only reads counters and cached page metadata.
 let polling = false, lastPool, selectedFrame, poolVersion = 0;
@@ -783,11 +1109,16 @@ function renderBuffer(pool) {
     let frame = host.children[i];
     if (!frame) {
       frame = element('button');
-      frame.onclick = () => { selectedFrame = i; $('frame-info').textContent = frame.title; };
+      frame.onclick = () => {
+        selectedFrame = i;
+        $('frame-info').textContent = frame.title;
+        if (frame.dataset.page) openPage(Number(frame.dataset.page));
+      };
       host.append(frame);
     }
     const page = frames[i];
     const state = page?.id == null ? 'free' : page.dirty ? 'dirty' : 'clean';
+    frame.dataset.page = page?.id ?? '';
     const text = state === 'free' ? '—' : 'P' + page.id;
     if (text !== frame.textContent) frame.textContent = text;
     frame.className = state;
@@ -810,17 +1141,7 @@ async function poll() {
   } catch { connection(false); }
   finally { polling = false; }
 }
-$('flush').onclick = async () => {
-  $('flush').disabled = true;
-  try {
-    lastPool = await api('checkpoint', {});
-    poolVersion++;
-    renderBuffer(lastPool);
-    await status();
-    notify('Checkpoint complete');
-  } catch (err) { notify(err.message, true); }
-  finally { $('flush').disabled = false; }
-};
+$('flush').onclick = () => transact('checkpoint');
 
 async function benchmark() {
   if ($('benchmark-run').disabled) return;
@@ -844,6 +1165,20 @@ async function benchmark() {
     bar('INDEX_SCAN',data.index_us,data.index_scanned,'var(--fill)');
     bar('SEQ_SCAN',data.seq_us,data.seq_scanned,'var(--blue)');
     plot.append(element('p','', 'Mean latency per query over ' + plural(data.iterations,'iteration') + '. Shorter bars indicate faster reads.'));
+    const details = element('table');
+    const head = details.createTHead().insertRow();
+    for (const title of ['Access path','Scanned','Mean','P50','P95']) head.append(element('th','',title));
+    const body = details.createTBody();
+    for (const [label,prefix] of [['Primary key','index'], ['Unindexed key','seq'], ['LIMIT 10','limit'], ['All rows','full']]) {
+      const row = body.insertRow();
+      row.insertCell().textContent = label;
+      row.insertCell().textContent = number(data[prefix + '_scanned']);
+      row.insertCell().textContent = micros(data[prefix + '_us']);
+      for (const suffix of ['_p50_us', '_p95_us']) {
+        row.insertCell().textContent = data[prefix + suffix] == null ? '—' : micros(data[prefix + suffix]);
+      }
+    }
+    plot.append(details, element('p','', 'LIMIT 10 and All rows use the same unordered ID projection. Times include result construction.'));
     host.replaceChildren(metrics([
       ['Speedup', number(data.speedup) + '×'],['Rows written', number(data.rows)],
       ['Write time',number(data.write_ms) + ' ms'],['Rows / sec', data.write_ms ? number(Math.round(data.rows*1000/data.write_ms)) : '—']
@@ -866,5 +1201,12 @@ async function start() {
   poll();
 }
 start();
-setInterval(poll, 3000);
-document.addEventListener('visibilitychange', poll);
+readWal();
+function monitor() {
+  if (!document.hidden && !running) {
+    poll();
+    readWal();
+  }
+}
+setInterval(monitor, 3000);
+document.addEventListener('visibilitychange', monitor);

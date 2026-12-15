@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 
 pub const MAX_VALUE_SIZE: usize = 16 * 1024 * 1024;
 pub(super) const HEADER: usize = 12;
-const INLINE_LIMIT: usize = 1000;
+pub(crate) const INLINE_LIMIT: usize = 1000;
 const CHUNK: usize = PAGE_SIZE - HEADER;
 const LEAF: &[u8; 4] = b"BPL1";
 const INTERNAL: &[u8; 4] = b"BPI1";
@@ -223,7 +223,7 @@ impl Node {
             .with_context(|| format!("corrupt B+ tree page {}", id.0))
     }
 
-    fn decode(page: &Page, order: usize) -> Result<Self> {
+    pub(super) fn decode(page: &Page, order: usize) -> Result<Self> {
         let (count, link) = fields(page)?;
         ensure!(count < order && count <= CHUNK / 12, "invalid key count");
         let mut input = &page[HEADER..];

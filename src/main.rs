@@ -13,6 +13,7 @@ const HELP: &str = "\
 FerroDB — embedded SQL database and local Studio
 
 Usage: ferrodb [--cli] [--db FILE] [--cache PAGES] [--order N] [--port PORT] [--no-browser]
+  --upgrade-v1 FILE  Copy a closed v1 database to FILE.v2.db and exit
   --cli          Start the terminal shell instead of Studio
   --db FILE      Database path (default: ferrodb.db beside this executable)
   --cache PAGES  Buffer pool capacity, 1..65536 (default: 64)
@@ -44,6 +45,15 @@ fn options() -> Result<Option<Options>> {
         let flag = arg.to_string_lossy();
         let mut value = || args.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_ref() {
+            "--upgrade-v1" => {
+                let source = PathBuf::from(value()?);
+                let mut name = source.as_os_str().to_owned();
+                name.push(".v2.db");
+                let output = PathBuf::from(name);
+                ferrodb::storage::Pager::upgrade_v1(&source, &output)?;
+                println!("Created {}. Open with --db {:?}", output.display(), output);
+                return Ok(None);
+            }
             "--cli" => opt.cli = true,
             "--no-browser" => opt.browser = false,
             "--db" => opt.path = std::path::absolute(value()?)?,
@@ -112,9 +122,13 @@ async fn main() -> Result<()> {
             }
         })
         .await?;
-    db.lock()
-        .map_err(|_| anyhow::anyhow!("database unavailable"))?
-        .checkpoint()?;
+    let mut db = db
+        .lock()
+        .map_err(|_| anyhow::anyhow!("database unavailable"))?;
+    if db.in_transaction() {
+        db.execute("ROLLBACK")?;
+    }
+    db.checkpoint()?;
     Ok(())
 }
 
