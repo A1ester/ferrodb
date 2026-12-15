@@ -1,0 +1,25 @@
+[package]
+name = "ferrodb"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "An embedded relational database with a page-backed B+ tree and offline SQL studio"
+repository = "https://github.com/A1ester/ferrodb"
+default-run = "ferrodb"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1", "query"] }
+bincode = "1.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+webbrowser = { version = "1", default-features = false }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

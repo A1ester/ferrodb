@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>FerroDB · SQL workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23027e77'/%3E%3Cpath fill='white' d='M7 7h19l-4 5H7zm0 7h14l-4 5h-5v6H7z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="wordmark">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7"/><path fill="white" d="M7 7h19l-4 5H7zm0 7h14l-4 5h-5v6H7z"/></svg>
+      FerroDB
+    </div>
+    <div class="file">
+      <i data-icon="db"></i>
+      <span id="path" dir="rtl">ferrodb.db</span>
+      <span id="file-size"></span>
+      <span class="connection" id="connection">Connecting</span>
+    </div>
+    <div class="actions">
+      <button id="run" class="primary" title="Run SQL or selection (Ctrl+Enter)"><i data-icon="run"></i>Run <kbd>Ctrl ↵</kbd></button>
+      <button id="explain" title="Explain the selected SELECT statement (Ctrl+Shift+Enter)"><i data-icon="flow"></i>Explain</button>
+      <span class="separator"></span>
+      <button id="sample" title="Load customers, orders and products"><i data-icon="sample"></i>Load Sample DB</button>
+      <button id="bench-shortcut" title="Run the benchmark with the current row count"><i data-icon="gauge"></i>Benchmark</button>
+      <button id="theme" class="icon-button" title="Toggle dark theme" aria-label="Toggle dark theme"><i data-icon="moon"></i></button>
+    </div>
+  </header>
+  <main>
+    <aside id="explorer">
+      <div class="panel-head">
+        <span class="caps">Schema Explorer</span>
+        <button class="icon-button" id="refresh" title="Refresh schema" aria-label="Refresh schema"><i data-icon="refresh"></i></button>
+      </div>
+      <div class="search"><i data-icon="search"></i><input type="search" placeholder="Filter tables…" id="filter" aria-label="Filter tables"></div>
+      <div class="object-head"><i data-icon="db"></i><strong id="dbname">ferrodb.db</strong></div>
+      <div class="object-label"><span>Tables</span><span id="table-count">0</span></div>
+      <div id="tables"></div>
+      <div class="side-footer">
+        <button id="monitor" title="Open Buffer Pool Monitor">Buffer pool <i data-icon="arrow"></i></button>
+        <div class="mini-meter" id="meter"><div id="cached"></div><div id="modified"></div></div>
+        <div class="row"><span id="usage">— frames</span><span id="cache">— hit rate</span></div>
+      </div>
+    </aside>
+    <div id="v-split" class="split" title="Drag to resize explorer"></div>
+    <section id="workspace">
+      <section class="editor-pane" aria-label="SQL editor">
+        <div class="editor-tabs">
+          <button id="sidebar" class="icon-button" aria-label="Toggle schema explorer" title="Toggle schema explorer"><i data-icon="sidebar"></i></button>
+          <div id="documents" class="row"></div>
+          <button id="new" class="icon-button" title="New SQL tab" aria-label="New SQL tab"><i data-icon="plus"></i></button>
+          <button id="history-toggle" aria-expanded="false" aria-controls="history"><i data-icon="history"></i>History<i data-icon="down"></i></button>
+        </div>
+        <div id="history" hidden>
+          <div class="panel-head"><span class="caps">Query history</span><button id="clear">Clear</button></div>
+          <div id="entries"></div>
+        </div>
+        <div class="snippets" id="snippets">
+          <span class="muted">Snippets</span>
+          <button data-sql="select">SELECT</button><button data-sql="insert">INSERT</button>
+          <button data-sql="create">CREATE TABLE</button><button data-sql="describe">DESCRIBE</button>
+          <button data-sql="show">SHOW TABLES</button>
+          <span id="position" class="muted">Ln 1, Col 1</span>
+        </div>
+        <div class="source">
+          <div id="gutter" aria-hidden="true"></div>
+          <div class="input">
+            <div id="current-line"></div>
+            <pre aria-hidden="true" id="highlight"></pre>
+            <textarea id="sql" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="SQL editor" wrap="off">SHOW TABLES;</textarea>
+          </div>
+        </div>
+      </section>
+      <div id="h-split" class="split" title="Drag to resize editor"></div>
+      <section class="output" aria-label="Output">
+        <div class="tabs" role="tablist" aria-label="Results and tools">
+          <button role="tab" data-tab="grid" aria-selected="true"><i data-icon="table"></i>Data Grid</button>
+          <button role="tab" data-tab="plan" aria-selected="false"><i data-icon="flow"></i>Execution Plan</button>
+          <button role="tab" data-tab="tree" aria-selected="false"><i data-icon="tree"></i>B+Tree Inspector</button>
+          <button role="tab" data-tab="buffer" aria-selected="false"><i data-icon="memory"></i>Buffer Pool</button>
+          <button role="tab" data-tab="benchmark" aria-selected="false"><i data-icon="gauge"></i>Benchmark</button>
+        </div>
+        <div id="grid" class="view">
+          <div id="grid-tools" class="tools" hidden>
+            <select id="result-select" aria-label="Result set"></select>
+            <span id="result-title"></span>
+            <div class="search"><i data-icon="search"></i><input type="search" placeholder="Filter rows…" id="find" aria-label="Filter result rows"></div>
+            <button class="icon-button" id="copy" title="Copy filtered rows as TSV" aria-label="Copy rows"><i data-icon="copy"></i></button>
+            <span class="separator"></span>
+            <span id="pages"></span>
+            <button class="icon-button" id="prev" title="Previous page" aria-label="Previous page"><i data-icon="left"></i></button>
+            <button class="icon-button" id="next" title="Next page" aria-label="Next page"><i data-icon="right"></i></button>
+          </div>
+          <div id="grid-body" class="scroll"></div>
+        </div>
+        <div id="plan" class="view scroll" hidden></div>
+        <div id="tree" class="view" hidden>
+          <div class="tools">
+            <select id="table-select" aria-label="Inspect table"></select>
+            <span id="tree-info" class="muted"></span>
+            <span class="push"></span>
+            <button class="icon-button" id="tree-refresh" title="Refresh tree" aria-label="Refresh tree"><i data-icon="refresh"></i></button>
+            <span class="separator"></span>
+            <button class="icon-button" id="zoom-out" title="Zoom out" aria-label="Zoom out"><i data-icon="minus"></i></button>
+            <span id="zoom">100%</span>
+            <button class="icon-button" id="zoom-in" title="Zoom in" aria-label="Zoom in"><i data-icon="plus"></i></button>
+            <button class="icon-button" id="fit" title="Fit tree" aria-label="Fit tree"><i data-icon="fit"></i></button>
+          </div>
+          <div id="canvas">
+            <svg id="graph" aria-label="B+ tree topology" role="img">
+              <defs><marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 L8 4 L0 8Z"/></marker></defs>
+              <g id="topology"></g>
+            </svg>
+            <div id="tree-empty"></div>
+          </div>
+          <div class="legend"><span class="branch">Internal page</span><span class="leaf">Leaf page</span><span class="links">Next leaf</span><span class="push"></span><span class="muted">Drag to pan · Scroll to zoom</span></div>
+        </div>
+        <div id="buffer" class="view scroll" hidden>
+          <div class="tools"><strong>Buffer Pool Monitor</strong><span class="muted" id="pool-label"></span><span class="push"></span><button id="flush" title="Flush dirty pages to disk"><i data-icon="save"></i>Checkpoint</button></div>
+          <div id="counters" class="metrics"></div>
+          <div id="frames"></div>
+          <div class="legend"><span class="clean">Clean</span><span class="dirty">Dirty</span><span class="free">Free</span><span class="push"></span><span id="frame-info">Select a frame for details</span></div>
+        </div>
+        <div id="benchmark" class="view scroll" hidden>
+          <div class="tools">
+            <strong>Benchmark</strong>
+            <span class="push"></span>
+            <select id="volume" aria-label="Benchmark rows"><option value="1000">1,000 rows</option><option value="10000" selected>10,000 rows</option><option value="50000">50,000 rows</option></select>
+            <button id="benchmark-run" class="primary"><i data-icon="run"></i>Run benchmark</button>
+          </div>
+          <div id="bench-body"></div>
+        </div>
+      </section>
+    </section>
+  </main>
+  <footer>
+    <div id="activity" role="status"><i data-icon="check"></i>Ready</div>
+    <div id="stats"></div>
+    <span class="push"></span>
+    <span id="order"></span>
+    <span class="separator"></span>
+    <span>UTF-8</span>
+    <span class="separator"></span>
+    <span>SQL</span>
+  </footer>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>

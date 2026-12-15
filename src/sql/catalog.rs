@@ -1,0 +1,199 @@
+//! Persistent table metadata and typed row encoding.
+use anyhow::{bail, ensure, Context, Result};
+use bincode::Options;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+
+use crate::storage::{BufferPool, PageId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub(super) enum Kind {
+    Int,
+    Float,
+    Text,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int => "INT",
+            Self::Float => "FLOAT",
+            Self::Text => "TEXT",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) enum Scalar {
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl Scalar {
+    pub fn coerce(self, column: &Column) -> Result<Self> {
+        match (column.kind, self) {
+            (Kind::Int, value @ Self::Int(_)) | (Kind::Text, value @ Self::Text(_)) => Ok(value),
+            (Kind::Float, Self::Int(value)) => Ok(Self::Float(value as f64)),
+            (Kind::Float, Self::Float(value)) if value.is_finite() => Ok(Self::Float(value)),
+            _ => bail!("expected {} for column {}", column.kind.name(), column.name),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Int(n) => Value::from(*n),
+            Self::Float(n) => Value::from(*n),
+            Self::Text(t) => Value::from(t.as_str()),
+        }
+    }
+
+    //Both operands were checked against the same column when binding or
+    //decoding. Floating-point values are finite, including signed zero.
+    pub fn compare(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a.cmp(b),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(b).expect("finite FLOAT values"),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            _ => unreachable!("mismatched column types"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Column {
+    pub name: String,
+    pub kind: Kind,
+    pub primary: bool,
+}
+
+pub(super) fn primary_key(columns: &[Column]) -> Result<usize> {
+    let mut names = HashSet::new();
+    let mut key = None;
+    for (index, col) in columns.iter().enumerate() {
+        ensure!(
+            names.insert(col.name.to_ascii_lowercase()),
+            "duplicate column: {}",
+            col.name
+        );
+        if col.primary {
+            ensure!(col.kind == Kind::Int, "PRIMARY KEY must have type INT");
+            ensure!(key.is_none(), "only one PRIMARY KEY is allowed");
+            key = Some(index);
+        }
+    }
+    key.context("table requires an INT PRIMARY KEY")
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Table {
+    pub name: String,
+    pub columns: Vec<Column>,
+    pub key: usize,
+    pub order: usize,
+    pub root: PageId,
+    pub rows: usize,
+}
+
+pub(super) type Row = Vec<Scalar>;
+
+impl Table {
+    pub fn index(&self, column: &str) -> Result<usize> {
+        self.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(column))
+            .with_context(|| format!("unknown column {column} in {}", self.name))
+    }
+
+    pub fn check_row(&self, values: Row) -> Result<Row> {
+        ensure!(
+            values.len() == self.columns.len(),
+            "expected {} values for {}, received {}",
+            self.columns.len(),
+            self.name,
+            values.len()
+        );
+        values
+            .into_iter()
+            .zip(&self.columns)
+            .map(|(v, c)| v.coerce(c))
+            .collect()
+    }
+
+    pub fn row_key(&self, row: &[Scalar]) -> Result<i64> {
+        match row.get(self.key) {
+            Some(Scalar::Int(k)) => Ok(*k),
+            _ => bail!("invalid primary key in {}", self.name),
+        }
+    }
+
+    pub fn decode(&self, key: i64, bytes: &[u8]) -> Result<Row> {
+        let values: Row = decode(bytes).context("invalid row encoding")?;
+        ensure!(
+            values.len() == self.columns.len() && self.row_key(&values)? == key,
+            "damaged row for key {key}"
+        );
+        for (item, column) in values.iter().zip(&self.columns) {
+            let valid = match (item, column.kind) {
+                (Scalar::Int(_), Kind::Int) | (Scalar::Text(_), Kind::Text) => true,
+                (Scalar::Float(n), Kind::Float) => n.is_finite(),
+                _ => false,
+            };
+            ensure!(
+                valid,
+                "invalid value in column {} for key {key}",
+                column.name
+            );
+        }
+        Ok(values)
+    }
+}
+
+pub(super) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    Ok(bincode::DefaultOptions::new().serialize(value)?)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(bincode::DefaultOptions::new()
+        .with_limit(bytes.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(bytes)?)
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(super) struct Catalog(pub BTreeMap<String, Table>);
+
+impl Catalog {
+    pub fn load(pool: &mut BufferPool) -> Result<Self> {
+        let bytes = pool.load_catalog()?;
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let catalog: Self = decode(&bytes).context("invalid catalog encoding")?;
+        for (name, table) in &catalog.0 {
+            ensure!(
+                name == &table.name.to_ascii_lowercase()
+                    && table.key == primary_key(&table.columns)?
+                    && table.root.0 != 0
+                    && (4..=128).contains(&table.order),
+                "invalid metadata for {name}"
+            );
+        }
+        Ok(catalog)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Result<&mut Table> {
+        self.0
+            .get_mut(&name.to_ascii_lowercase())
+            .with_context(|| format!("unknown table: {name}"))
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Table> {
+        self.0
+            .get(&name.to_ascii_lowercase())
+            .with_context(|| format!("unknown table: {name}"))
+    }
+}

@@ -1,0 +1,88 @@
+//! A repeatable comparison on equivalent predicates over an isolated database.
+use crate::sql::Database;
+use crate::storage::DEFAULT_CAPACITY;
+use anyhow::{ensure, Result};
+use serde::Serialize;
+use std::fmt::Write;
+use std::time::Instant;
+
+#[derive(Debug, Serialize)]
+pub struct Measurement {
+    pub rows: usize,
+    pub write_ms: f64,
+    pub index_us: f64,
+    pub seq_us: f64,
+    pub speedup: f64,
+    pub index_scanned: usize,
+    pub seq_scanned: usize,
+    pub iterations: usize,
+}
+
+pub fn run(rows: usize) -> Result<Measurement> {
+    ensure!(
+        matches!(rows, 1000 | 10000 | 50000),
+        "choose 1000, 10000 or 50000 rows"
+    );
+    let dir = tempfile::tempdir()?;
+    let mut db = Database::open(dir.path().join("bench.db"), DEFAULT_CAPACITY, 128)?;
+    db.execute("CREATE TABLE events (id INT PRIMARY KEY, mirror INT, label TEXT)")?;
+    db.checkpoint()?;
+    let mut batches = Vec::new();
+    for start in (0..rows).step_by(500) {
+        let mut sql = String::from("INSERT INTO events VALUES ");
+        for id in start..start + 500 {
+            if id > start {
+                sql.push(',');
+            }
+            write!(sql, "({id},{id},'event-{id}')")?;
+        }
+        batches.push(sql);
+    }
+
+    let start = Instant::now();
+    for sql in batches {
+        ensure!(db.execute(&sql)?.affected == 500, "incomplete batch");
+    }
+    db.checkpoint()?;
+    let write_ms = start.elapsed().as_secs_f64() * 1000.;
+    let iterations = 16;
+    let mut elapsed = [0.0; 2];
+    let mut scanned = [0; 2];
+    //Two warm-up pairs; alternate which plan runs first on subsequent pairs.
+    for i in 0..iterations + 2 {
+        let key = (i * 7919 + 37) % rows;
+        let mut results = Vec::new();
+        for j in [i % 2, 1 - i % 2] {
+            let col = ["id", "mirror"][j];
+            let query = format!("SELECT label FROM events WHERE {col} = {key}");
+            let start = Instant::now();
+            let output = db.execute(&query)?;
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            ensure!(
+                output.plan == ["INDEX_SCAN", "SEQ_SCAN"][j],
+                "unexpected execution plan"
+            );
+            scanned[j] = output.scanned_rows;
+            ensure!(scanned[j] == [1, rows][j], "incorrect scan cardinality");
+            if i >= 2 {
+                elapsed[j] += us;
+            }
+            results.push(output.rows);
+        }
+        ensure!(
+            results[0] == results[1] && results[0].len() == 1,
+            "query mismatch"
+        );
+    }
+    let [index_us, seq_us] = elapsed.map(|v| v / iterations as f64);
+    Ok(Measurement {
+        rows,
+        write_ms,
+        index_us,
+        seq_us,
+        speedup: seq_us / index_us,
+        index_scanned: scanned[0],
+        seq_scanned: scanned[1],
+        iterations,
+    })
+}

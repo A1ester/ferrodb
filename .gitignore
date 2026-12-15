@@ -1,0 +1,9 @@
+/target/
+*.db
+*.db-*
+*.journal
+*.exe
+*.log
+.DS_Store
+.idea/
+.vscode/
