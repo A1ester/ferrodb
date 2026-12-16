@@ -25,7 +25,7 @@
       <button id="run" class="primary" title="Run SQL or selection (Ctrl+Enter)"><i data-icon="run"></i>Run <kbd>Ctrl ↵</kbd></button>
       <button id="explain" title="Explain the selected SELECT statement (Ctrl+Shift+Enter)"><i data-icon="flow"></i>Explain</button>
       <span class="separator"></span>
-      <button id="sample" title="Load customers, orders and products"><i data-icon="sample"></i>Load Sample DB</button>
+      <button id="sample" title="Load customers, products and orders with a composite index"><i data-icon="sample"></i>Load Sample DB</button>
       <button id="bench-shortcut" title="Run the benchmark with the current row count"><i data-icon="gauge"></i>Benchmark</button>
       <button id="theme" class="icon-button" title="Toggle dark theme" aria-label="Toggle dark theme"><i data-icon="moon"></i></button>
     </div>
@@ -63,9 +63,13 @@
         <div class="snippets" id="snippets">
           <span class="muted">Snippets</span>
           <button data-sql="select">SELECT</button><button data-sql="insert">INSERT</button>
+          <button data-sql="join" title="Join orders to customers from the sample database">JOIN</button>
+          <button data-sql="group" title="Group customer orders by ID and name with HAVING">GROUP BY</button>
+          <button data-sql="index" title="Create a secondary index on the current table">CREATE INDEX</button>
+          <button data-sql="analyze" title="Trace an indexed lookup in the sample database">EXPLAIN ANALYZE</button>
           <button data-sql="create">CREATE TABLE</button><button data-sql="describe">DESCRIBE</button>
           <button data-sql="show">SHOW TABLES</button>
-          <button id="analyze" title="Execute the selected SELECT with operator timings (Ctrl+Alt+Enter)">EXPLAIN ANALYZE</button>
+          <button id="analyze" title="Execute the selected SELECT with operator timings (Ctrl+Alt+Enter)"><i data-icon="flow"></i>Analyze</button>
           <span id="position" class="muted">Ln 1, Col 1</span>
         </div>
         <div class="source">
@@ -105,6 +109,7 @@
         <div id="tree" class="view" hidden>
           <div class="tools">
             <select id="table-select" aria-label="Inspect table"></select>
+            <select id="index-select" aria-label="Inspect index"></select>
             <span id="tree-info" class="muted"></span>
             <form id="locate" class="search">
               <i data-icon="search"></i><input id="locate-key" type="search" placeholder="Key or page (P12)" aria-label="Locate key or page" required>

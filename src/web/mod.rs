@@ -235,14 +235,34 @@ async fn buffer(State(app): State<App>, headers: HeaderMap) -> ApiResult {
 #[derive(Deserialize)]
 struct Table {
     table: String,
-}
-async fn tree(State(app): State<App>, headers: HeaderMap, Query(t): Query<Table>) -> ApiResult {
-    btree(State(app), headers, Path(t.table)).await
+    index: Option<String>,
 }
 
-async fn btree(State(app): State<App>, headers: HeaderMap, Path(table): Path<String>) -> ApiResult {
-    app.access(headers, Access::Inspect, move |db| db.inspect(&table))
-        .await
+#[derive(Deserialize)]
+struct Index {
+    index: Option<String>,
+}
+async fn tree(State(app): State<App>, headers: HeaderMap, Query(t): Query<Table>) -> ApiResult {
+    btree(
+        State(app),
+        headers,
+        Path(t.table),
+        Query(Index { index: t.index }),
+    )
+    .await
+}
+
+async fn btree(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(table): Path<String>,
+    Query(index): Query<Index>,
+) -> ApiResult {
+    app.access(headers, Access::Inspect, move |db| match index.index {
+        Some(name) if !name.eq_ignore_ascii_case("primary") => db.inspect_index(&table, &name),
+        _ => db.inspect(&table),
+    })
+    .await
 }
 
 async fn page_info(
@@ -329,6 +349,7 @@ async fn sample(State(app): State<App>, headers: HeaderMap, Json(_): Json<Value>
         let schema = db.schema();
         let tables = schema.as_array().unwrap();
         let mut matches = 0;
+        let mut indexed = false;
         for (name, cols, kinds) in [
             (
                 "orders",
@@ -362,6 +383,13 @@ async fn sample(State(app): State<App>, headers: HeaderMap, Json(_): Json<Value>
                             })),
                     "sample table name conflict: {name}"
                 );
+                if name == "orders" {
+                    indexed = table["indexes"].as_array().is_some_and(|indexes| {
+                        indexes
+                            .iter()
+                            .any(|index| index["columns"] == json!(["status", "amount"]))
+                    });
+                }
                 matches += 1;
             }
         }
@@ -369,7 +397,26 @@ async fn sample(State(app): State<App>, headers: HeaderMap, Json(_): Json<Value>
             matches == 0 || matches == 3,
             "a sample table name is already in use"
         );
+        //Preflight a name collision before issuing SQL in a caller-owned transaction.
+        if !indexed {
+            for table in tables {
+                ensure!(
+                    !table["indexes"].as_array().is_some_and(|indexes| {
+                        indexes.iter().any(|idx| {
+                            idx["name"]
+                                .as_str()
+                                .is_some_and(|s| s.eq_ignore_ascii_case("idx_orders_status_amount"))
+                        })
+                    }),
+                    "sample index name conflict: idx_orders_status_amount"
+                );
+            }
+        }
         if matches == 3 {
+            //Upgrade an existing sample without replacing its rows or custom indexes.
+            if !indexed {
+                db.execute("CREATE INDEX idx_orders_status_amount ON orders (status, amount)")?;
+            }
             return Ok(Output {
                 results: db.execute_batch("SELECT * FROM orders ORDER BY id;")?,
             });

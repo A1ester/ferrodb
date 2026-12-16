@@ -20,6 +20,7 @@ pub(super) enum Token {
     Left,
     Right,
     Star,
+    Dot,
     Comma,
     Semi,
 }
@@ -52,6 +53,7 @@ pub(super) fn lex(input: &str) -> Result<Vec<(usize, Token)>> {
             '(' => Token::Left,
             ')' => Token::Right,
             '*' => Token::Star,
+            '.' if !it.peek().is_some_and(|(_, c)| c.is_ascii_digit()) => Token::Dot,
             ',' => Token::Comma,
             ';' => Token::Semi,
             '=' => Token::Compare(Op::Eq),

@@ -2,9 +2,9 @@
 
 FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. The same executor powers all three interfaces.
 
-**v0.2.0** adds multi-statement transactions, incremental write-ahead logging, streaming queries and `EXPLAIN ANALYZE`. Follow a query through the B+ tree, inspect its 4 KiB pages and watch transactions reach the WAL.
+**v0.3.0** adds persistent composite secondary indexes, SQL NULL semantics, inner and left joins, and grouped aggregates. Run `EXPLAIN ANALYZE` to see which input builds the hash table, how many rows survive HAVING, and which index pages the engine reads. Primary and secondary changes share the same write-ahead log (WAL) transaction.
 
-![FerroDB Studio showing a three-level order index with linked leaves](docs/studio.png)
+![FerroDB Studio tracing a lookup through the orders composite index](docs/studio.png)
 
 ## Quick start
 
@@ -23,6 +23,10 @@ cargo build --release --locked
 With no arguments, FerroDB opens or creates `ferrodb.db` beside the executable, binds to `127.0.0.1:8080` and opens your default browser. When the port is busy, it tries the next port. The terminal prints the selected URL. Keep the process running while you work. Press **Ctrl+C** in the terminal to checkpoint and exit.
 
 HTML, CSS, JavaScript, icons and charts ship inside the binary. The workbench runs offline without a package manager, CDN or separate web server.
+
+### Opening a v0.2 database
+
+Close and checkpoint the old instance, then back up the database. Open it directly with v0.3. The first committed write saves a new catalog, keeping existing records and the v2 page header. Primary keys are non-null. Other columns in existing tables allow NULL. Keep the backup for downgrades because v0.2 cannot read the new catalog.
 
 ### Opening a v0.1 database
 
@@ -48,6 +52,24 @@ FROM orders
 WHERE id >= 4 AND id <= 7
 ORDER BY amount DESC;
 ```
+
+Try the composite index and a grouped join on the same data. The first query on a fresh sample reads five matching orders. Select `idx_orders_status_amount` in **B+Tree Inspector** to see the range. Switch to **PRIMARY** to view the lookups. The second query retains customers who have no paid orders. Their order count is zero and their total is NULL.
+
+```sql
+EXPLAIN ANALYZE
+SELECT id, amount FROM orders
+WHERE status = 'Paid' AND amount >= 100
+ORDER BY amount DESC;
+
+SELECT c.id, c.name, COUNT(o.id) AS paid_count, SUM(o.amount) AS total
+FROM customers c LEFT JOIN orders o
+  ON c.id = o.customer_id AND o.status = 'Paid'
+GROUP BY c.id, c.name
+HAVING COUNT(o.id) <= 2
+ORDER BY total DESC, c.id;
+```
+
+To build another access path over existing rows, run `CREATE INDEX idx_customer ON orders(customer_id)`. Use `DROP INDEX idx_customer` to release its pages. Sample loading preserves edited rows and adds the status/amount index on older sample databases.
 
 Run the following statements one at a time. Check **Execution Plan** for actual row counts and cumulative operator timings. In **Transactions / WAL**, observe the active writer and compare the LSN and WAL size before and after a checkpoint.
 
@@ -109,15 +131,19 @@ Use `execute_batch` for a script. The parser checks the full script first. Outsi
 
 | Operation | Supported forms |
 | --- | --- |
-| Schema | `CREATE TABLE`, `DROP TABLE`, `SHOW TABLES`, `DESCRIBE` |
-| Types | `INT` (signed 64-bit), `FLOAT` (finite 64-bit), `TEXT` (UTF-8). Exactly one integer primary key |
+| Schema | `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX name ON table (col, …)`, `DROP INDEX`, `SHOW TABLES`, `DESCRIBE` |
+| Types | `INT` (signed 64-bit), `FLOAT` (finite 64-bit), `TEXT` (UTF-8). Optional column `NOT NULL` and exactly one non-null integer primary key |
 | Writes | `INSERT INTO … VALUES` with one or more complete rows, `UPDATE … SET` with literal assignments, `DELETE FROM` |
-| Reads | `SELECT *` or a column list, optional `WHERE`, single-column `ORDER BY … ASC/DESC`, `LIMIT` |
-| Predicates | `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, parentheses, `AND`, `OR` |
+| Reads | `SELECT *`, qualified wildcards and columns, `AS` aliases, `WHERE`, multi-column `ORDER BY … ASC/DESC`, `LIMIT` |
+| Joins | Table aliases, chained `[INNER] JOIN` and `LEFT [OUTER] JOIN` with `ON`. Equality keys use hashing. Other joins use nested loops |
+| Groups | `GROUP BY` one or more columns, `HAVING`, `COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`. HAVING and ORDER BY accept aggregate expressions and projection aliases |
+| Predicates | `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, parentheses, `NOT`, `AND`, `OR` |
 | Transactions | `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`, `CHECKPOINT` |
 | Plans | `EXPLAIN SELECT` estimates work without executing. `EXPLAIN ANALYZE SELECT` executes and measures the operator tree |
 
 Keywords and ASCII identifiers are case-insensitive. Enclose strings in single quotes and escape apostrophes by doubling them. The parser accepts line and block comments.
+
+Comparisons with NULL return Unknown, including `NULL = NULL`. WHERE, HAVING and ON require True. NULL sorts **first in ascending order** and **last in descending order**. GROUP BY puts all NULLs for a key in the same group. Column aggregates ignore NULL. On empty input without GROUP BY, counts are zero and the other aggregates return NULL. Column comparisons require matching types. A FLOAT column accepts an INT literal.
 
 ## Internals
 
@@ -129,7 +155,7 @@ flowchart TD
     API[Rust caller] --> DB
     DB --> SQL[Lexer / Parser / Planner / Executor]
     SQL --> Catalog[Catalog]
-    SQL --> Index[Per-table B+ tree]
+    SQL --> Index[Primary and secondary B+ trees]
     Index --> Pool[LRU buffer pool]
     Catalog --> Pool
     Pool --> Pager[4096-byte pager]
@@ -138,7 +164,7 @@ flowchart TD
     Checkpoint --> Files[(Database file)]
 ```
 
-The planner compares estimated index and sequential costs. A primary-key probe uses direct lookup and ranges follow linked leaves. A pull cursor stops at the requested number of matches when no sort is required. Ascending primary-key order reuses the tree order. Other ordered queries with a limit use a bounded heap. The executor checks residual predicates on every candidate. Each result includes plan type, rows visited, affected rows, page reads and elapsed time. See [architecture](docs/architecture.md) for the page layout, splitting, deletion, cache and recovery algorithms.
+The planner compares `SEQ_SCAN`, `INDEX_SCAN` and `SECONDARY_INDEX_SCAN` using the table size, tree order, candidate ranges and limit. An index on `(status, amount)` can seek by status or by status plus an amount range. An amount-only predicate has no usable prefix. Each secondary tuple ends in the integer primary key. The cursor fetches that row and checks the full predicate. Simple scans can stop at a limit when input order suffices. Blocking single-column sorts with a limit use a bounded heap. Each result includes plan type, rows visited, affected rows, page reads and elapsed time. See [architecture](docs/architecture.md) for the page layout, splitting, deletion, cache and recovery algorithms.
 
 ### Scope and durability
 
@@ -146,17 +172,19 @@ The planner compares estimated index and sequential costs. A primary-key probe u
 - A write transaction appends changed pages once and syncs its commit record. Checkpoints run automatically at 8 MiB of WAL or 1,024 distinct committed dirty pages. Checkpoint and close the database before copying it. During recovery keep `FILE.wal` with its matching `FILE`.
 - A rollback or publication failure fences the database. Stop the process, preserve both files, resolve the I/O error and reopen. Check committed state before retrying an uncertain commit. A damaged header or complete WAL frame stops recovery. [Recovery details](docs/architecture.md) describe the failure boundaries.
 - Studio binds only to loopback and checks browser origins. Local programs can access the service without credentials. Use it on a trusted machine. The HTTP request limit is 2 MiB.
-- SQL supports a single table per query. Secondary indexes, joins, aggregation, NULLs and concurrent writers are outside this release. Rows can occupy up to 16 MiB. Returned results, unrestricted sorts and the key list for a mass update or deletion can consume memory beyond the buffer pool.
+- Rows can occupy up to 16 MiB. Joins, groups, multi-column sorts and returned results use memory outside the page cache. Index builds are synchronous. There is no MVCC, concurrent write execution, subquery support or cost-based join reordering in this release.
 
 ## Performance
 
-| Rows | Insert + checkpoint (ms) | INDEX_SCAN (µs) | SEQ_SCAN (µs) | LIMIT 10 (µs) | All IDs (ms) |
+| Rows | Insert + checkpoint (ms) | PK (µs) | Unindexed (µs) | Secondary + lookup (µs) | LIMIT 10 (µs) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 32.05 | 22.16 | 513.87 | 39.12 | 0.70 |
-| 10,000 | 297.92 | 39.22 | 6,812.61 | 53.70 | 9.07 |
-| 50,000 | 1,533.37 | 73.74 | 41,719.70 | 90.06 | 55.63 |
+| 1,000 | 24.49 | 10.53 | 429.59 | 17.14 | 17.12 |
+| 10,000 | 169.49 | 19.18 | 4,354.32 | 49.54 | 26.45 |
+| 50,000 | 627.25 | 32.65 | 24,144.57 | 64.85 | 39.59 |
 
-These are medians of three Windows 11 release runs with order 128 and 64 cache frames. Point probes select the same label using the primary key or a regular column. The last two columns compare returning ten IDs to returning every ID. At all three sizes the limited scan visits ten rows. The [benchmark notes](docs/benchmark.md) include P50/P95, raw runs and measurement boundaries.
+With 10,000 events and 100 buckets, an inner hash join returned 10,000 rows in 10.230 ms. Grouping the events by bucket with `COUNT(*)` and `SUM(id)` returned 100 rows in 5.616 ms.
+
+These are medians of three Windows 11 release runs, with one client, 64 frames and order 128. The unindexed and secondary probes read the same label by equal-valued non-key columns. The write timer ends before building the index. The [benchmark notes](docs/benchmark.md) report the separate primary baseline, raw timings, percentiles and cache conditions.
 
 ## Development
 
@@ -168,7 +196,7 @@ cargo test --locked
 cargo run --release --locked --example benchmark
 ```
 
-The tests cover process exit before checkpoint, foreign WALs, partial writes, CRC failures, rollback I/O faults, early scan termination, ordered and shuffled inserts, tree balancing, query planning, CLI scripts and HTTP routes. The HTTP suite sends requests directly to the router without opening a port. A separate test briefly binds two loopback listeners to verify port fallback.
+The tests compare indexed queries with sequential scans and hash joins with nested loops. They cover NULL truth tables, empty groups, v0.2 catalog reads, index rebalancing and process exit before checkpoint, foreign WALs, partial writes, CRC failures, rollback I/O faults, early scan termination, ordered and shuffled inserts, tree balancing, query planning, CLI scripts and HTTP routes. The HTTP suite sends requests directly to the router without opening a port. A separate test briefly binds two loopback listeners to verify port fallback.
 
 ## License
 

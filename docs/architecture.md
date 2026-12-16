@@ -1,15 +1,15 @@
 # FerroDB architecture
 
-Each table has one clustered B+ tree. Its leaves hold complete rows or links to overflow pages, eliminating a separate heap lookup.
+Each table has a clustered primary B+ tree and zero or more secondary B+ trees. A primary leaf stores a complete typed row or an overflow pointer. A secondary leaf stores a sortable tuple ending in the primary key. The SQL executor follows this suffix back to the clustered tree.
 
 ```text
 CLI / local HTTP studio
           |
        Database
           |
-  lexer -> parser -> bound predicate -> executor
+  lexer -> parser -> binder and planner -> executor
                          |                 |
-                       catalog       one B+ tree per table
+                       catalog       primary + secondary trees
                          |                 |
                          +---- BufferPool -+---- private spill file
                                    |
@@ -22,7 +22,7 @@ The pager holds an exclusive file lock until close. A second open fails while th
 
 ## File format version 2
 
-Pages are 4,096 bytes. A `PageId(u32)` maps to byte offset `u64::from(id) * 4096`. The pager owns page zero. Other pages use zero as the end of a chain or an absent link. Fixed-width fields use little-endian byte order.
+Pages are 4,096 bytes. A `PageId(u32)` maps to byte offset `u64::from(id) * 4096`. The pager owns page zero. Other pages use zero as the end of a chain or an absent link. Fixed-width page headers and primary records are little-endian. Ordered numeric key components use big-endian bytes.
 
 | Header byte offset | Type | Meaning |
 | ---: | --- | --- |
@@ -44,11 +44,16 @@ The [pager](../src/storage/pager.rs) locks the database and validates the header
 | `BPI1` | Separator count | Leftmost child | Repeated i64 separator and u32 right child |
 | `BPL1` | Entry count | Next leaf | Repeated i64 key, u32 encoded length and value |
 | `BPO1` | Byte count | Next overflow page | Up to 4,084 bytes |
+| `BSL1` | Entry count, prefix budget | Next leaf | Secondary tuples |
+| `BSI1` | Separator count, prefix budget | Leftmost child | Secondary separators with right child IDs |
+| `BSO1` | Chunk length, zero | Next suffix page | Up to 4,084 suffix bytes |
 | `FREE` | Next free page | Unused | Unused |
 
-Tree pages use a u16 count followed by two reserved zero bytes at offset 4. All other link and count fields in the table are u32. Allocation pops the free-list head first, then extends the page count if needed. Freeing a page pushes it onto the list. Deleting data makes space reusable without shrinking the file.
+Primary tree pages use a u16 count and two reserved zero bytes at offset 4. Secondary pages use two u16 fields at offsets 4 and 6. All links are u32. Allocation pops the free-list head first, then extends the page count if needed. Freeing a page pushes it onto the list. Deleting data makes space reusable without shrinking the file.
 
 [Catalog pages](../src/storage/catalog.rs) form a chain. Its concatenated payload holds a map from ASCII-folded table names to schemas, primary-key positions, tree orders, root IDs and row counts. Both metadata and typed rows use bincode 1.3 `DefaultOptions` with variable-length integers. The [row decoder](../src/sql/catalog.rs) checks the column count, types, finite floats and agreement between the stored primary key and the index key.
+
+The v0.3 catalog payload begins with `ff 46 43 54 33` (0xff followed by `FCT3`). The first byte cannot begin a legacy bincode map length. A table adds a list of index names, ordered column offsets and root page IDs. Columns carry a `not_null` flag. The [catalog decoder](../src/sql/catalog.rs) loads an unmarked v0.2 map with only the primary key marked non-null and an empty index list. A successful SQL write saves the extended catalog. Reads and rolled-back transactions leave the old payload intact. Existing row tags 0–2 retain their meanings. Tag 3 represents SQL NULL and has no payload.
 
 The [tree codec](../src/btree/page.rs) stores up to 1,000 encoded bytes inline. Larger entries store a u32 pointer to a private overflow chain. The length field always describes the complete encoded row, capped at 16 MiB. Every overflow page except the last must be full.
 
@@ -69,6 +74,23 @@ Order 4, inserting 30 into a full leaf
 The [balancer](../src/btree/balance.rs) considers every feasible leaf split. It measures each half by the larger of its entry-count fraction and byte-usage fraction, then minimizes the difference. The right leaf inherits the previous successor. Its first key stays in the leaf and is copied into the parent. Internal splits divide the child array at its midpoint and promote the intervening separator. A split can propagate up the saved search path and allocate a new root.
 
 Deletion and shrinking updates repair a leaf when both occupancy fractions fall below half. An internal node needs repair when it has fewer than half the maximum children. The balancer combines adjacent siblings, merging into the left page if they fit or redistributing over the pair otherwise. It repairs separator minima and leaf links, frees surplus pages and replaces a single-child root with its child. An empty table keeps one leaf. The inspector walks levels breadth-first, checking key bounds, repeated page IDs and leaf links as it emits JSON.
+
+## Ordered secondary keys
+
+For `CREATE INDEX ix ON orders(status, amount)`, [key encoding](../src/btree/key.rs) concatenates three self-delimiting fields in the order `status, amount, id`. The final signed integer makes each key unique even when thousands of rows share the same indexed values. Fields have a fixed schema, so a byte comparison never needs to compare different numeric types.
+
+| Field | Tag | Following bytes in lexical order |
+| --- | --- | --- |
+| NULL | `00` | None |
+| INT | `01` | Flip the sign bit and emit eight big-endian bytes |
+| FLOAT | `02` | Canonicalize signed zero, complement negative bit patterns and flip the sign bit of nonnegative ones, then emit big-endian bytes |
+| TEXT | `03` | UTF-8, with each `00` escaped as `00 ff` and a final `00 00` |
+
+Integers sort across zero and text prefixes sort before longer strings, including embedded zero bytes. SQL rejects non-finite floats. The same encoder produces composite join and group keys. NULL handling is specific to each operator.
+
+[Secondary pages](../src/btree/secondary_page.rs) reserve `t = min(1000, floor(4084 / (m − 1)) − 12)` inline bytes per key at order `m`. Each entry holds a u32 total length, up to `t` bytes, an overflow head if longer, and a right child ID on internal pages. This bounds the largest node by one page. The leaf owns the immutable suffix chain. An internal separator borrows its reference. [Rebalancing](../src/btree/secondary.rs) repairs parent minima and forward links, merges siblings or redistributes keys, and contracts a one-child root. Inspection validates level order, subtree minima and leaf links through the cache bypass.
+
+[CREATE INDEX](../src/sql/index.rs) builds a new tree from primary rows in batches of at most 256, ending a batch once encoded keys reach 1 MiB. It resumes at the next representable primary key, checks the source cardinality and installs the root in the catalog. The index name is unique across the database. INSERT adds every tuple. UPDATE deletes the old tuple and inserts its replacement when any indexed component or the primary key changes. DELETE removes the tuples before removing the row. DROP INDEX and DROP TABLE release leaf-owned overflow chains and tree pages to the same free list. Primary pages, secondary pages, allocation metadata and the catalog use a single commit record. Rollback restores the saved catalog together with page undo. Recovery therefore needs no separate index rebuild.
 
 ## Cache and private writes
 
@@ -134,19 +156,35 @@ The recovery contract assumes a valid main header and a filesystem that honors s
 
 ## Planning and streaming
 
-The [parser](../src/sql/parser.rs) uses recursive descent. Parentheses precede `AND`, which precedes `OR`. The [planner](../src/sql/plan.rs) resolves columns and coerces literals before deriving inclusive integer intervals. Equality and ordered primary-key comparisons create bounds. `AND` intersects usable bounds. `OR` requires a bound in every branch and merges overlapping or adjacent intervals. An isolated `!=` yields no usable bounds.
+The [parser](../src/sql/parser.rs) uses recursive descent. Precedence is parentheses, `NOT`, `AND`, then `OR`. The [predicate binder](../src/sql/predicate.rs) checks every branch before execution. Any comparison involving NULL yields Unknown. Negation preserves Unknown. False dominates AND and True dominates OR. WHERE, HAVING and ON accept only True. IS NULL and IS NOT NULL always give a definite answer. Sorting places NULL first ascending and last descending. The [planner](../src/sql/plan.rs) resolves columns and coerces literals before deriving inclusive integer intervals. Equality and ordered primary-key comparisons create bounds. `AND` intersects usable bounds. `OR` requires a bound in every branch and merges overlapping or adjacent intervals. An isolated `!=` yields no usable bounds.
 
 The planner compares a sequential traversal with direct probes or range descents. A descent costs `max(1, ceil(log_order(max(1, N))))` logical units. Sequential cost adds the expected input prefix to one descent. Index cost adds estimated candidates to the cost of the expected interval descents. A finite interval is capped by its integer width and table cardinality. A one-sided range or residual-only predicate uses a one-third heuristic. A nonblocking limit reduces expected work. Point probes win ties. These estimates use no histograms.
 
-The [cursor](../src/btree/cursor.rs) retains a decoded leaf and visits its successor only on demand. It loads overflow values for requested records. The [executor](../src/sql/executor.rs) rechecks predicates, reuses ascending primary-key order and stops after the requested number of matches. Other orders use a bounded top-N heap with a limit or a full sort otherwise. Input position breaks ties. Updates and deletes first collect matching keys to prevent rebalancing from revisiting records. Client results are still collected for transport.
+For each secondary index the planner intersects conjuncts on the leftmost equality prefix (including `IS NULL`) and accepts one range dimension after it. The half-open bound for a prefix `p` ends at its shortest bytewise successor. Strict lower and inclusive upper limits use the same successor rule. A comparison excludes the NULL run. Conditions under OR or NOT stay residual. For instance, `status = 'Paid' AND amount >= 100` seeks to the encoded pair and stops at the successor of the Paid prefix. A predicate on amount alone cannot seek this index.
 
-`EXPLAIN` only binds and estimates. `EXPLAIN ANALYZE` consumes the same pipeline with per-operator clocks and discards projected data after measuring it. Each node reports estimated and actual rows, cumulative logical page visits and cumulative microseconds including its child. All I/O occurs at the scan in this unary pipeline. Ancestor totals must not be added together. Regular queries skip per-row timers. `visited_pages` records first visits in execution order. `page_reads` counts storage fetches separately from logical accesses.
+The secondary estimate divides cardinality by 16 per equality and by 3 or 8 for a one-sided or two-sided range, rounding up at each step. For depth `h`, estimated candidates `r` and index width `k` in columns, the score is `h + r × (1.2 + 0.2h) + 0.01k`. The candidate pays for a seek and primary lookups, with a small width penalty. The optimizer picks the cheapest eligible path. These fixed selectivities can mispredict skewed data. A fully fixed tuple is ordered by the primary suffix. For other secondary ranges, `ORDER BY pk ASC` needs a sort and the scan cannot claim early termination. An ordered primary scan can still win for a short limit.
+
+The [cursor](../src/btree/cursor.rs) retains a decoded leaf and visits its successor only on demand. It loads overflow values for requested records. The [executor](../src/sql/executor.rs) rechecks predicates, reuses ascending primary-key order and stops after the requested number of matches. Other single-column orders on simple scans use a bounded top-N heap with a limit or a full sort otherwise. The secondary cursor reads one tuple and fetches its primary row per pull. Input position breaks ties. Updates and deletes first collect matching keys to prevent rebalancing from revisiting records. Client results are still collected for transport.
+
+`EXPLAIN` only binds and estimates. `EXPLAIN ANALYZE` consumes the same pipeline with per-operator clocks and discards projected data after measuring it. Each node reports estimated and actual rows, cumulative logical page visits and cumulative microseconds including its child. Join nodes sum page visits from both input branches. Timings at parent operators include work below them. Ancestor totals must not be added together. Regular queries skip per-row timers. `visited_pages` records first visits in execution order. `page_reads` counts storage fetches separately from logical accesses.
+
+## Joins and aggregation
+
+The [binder](../src/sql/relational/bind.rs) resolves each table alias in join order. Unqualified names must have exactly one source. A WHERE conjunct confined to the base table or an inner input can enter its access plan. Predicates on a nullable right input of LEFT JOIN stay above the join so that filtering cannot invent null-extended matches.
+
+[HashJoin](../src/sql/relational/join.rs) extracts cross-input equalities from AND terms and builds a hash table over the smaller actual input. Each key references a list of row positions. A NULL component disqualifies the key. Probe hits are checked against the complete ON expression. Per-left-row match lists preserve duplicates and permit a left build even for LEFT JOIN. Only unmatched left rows receive NULL padding. With no usable equality, NestedLoopJoin tests every pair. Join order follows the SQL text. Estimated work is the sum of input sizes for hashing or their product for nested loops.
+
+[HashAggregate](../src/sql/relational/aggregate.rs) maps encoded group keys to accumulator slots. NULL values group together. Projection, HAVING and ORDER BY share aggregate calls, including expressions absent from the select list. COUNT(*) counts rows. Column aggregates skip NULL inputs. Integer SUM uses an i128 accumulator and checks the final i64 result. AVG produces FLOAT. An ungrouped aggregate starts with one group even on empty input. Both counts return zero and other aggregates return NULL on an empty group. GROUP BY creates no groups for an empty input.
+
+The [relational executor](../src/sql/relational.rs) materializes input rows, join matches and grouped results in memory. HAVING precedes ordering and limiting. Multi-column sorts use each field’s own direction. Large joins can exceed the page cache budget because operator storage is separate. There is one writer and no MVCC.
 
 ## Studio inspection
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/btree/{table}` | Validated topology and leaf links |
+| `GET /api/btree/{table}` | Primary topology and leaf links |
+| `GET /api/btree/{table}?index={name}` | Secondary topology with decoded key tuples |
+| `GET /api/tree?table={table}&index={name}` | Query-parameter variant of the tree endpoint |
 | `GET /api/page/{id}` | Current logical image, metadata and contiguous half-open byte ranges |
 | `GET /api/wal` | Health, owner flag, transaction ID, LSNs, file size and up to 128 recent events |
 | `POST /api/transaction` | JSON action of `begin`, `commit`, `rollback` or `checkpoint` |

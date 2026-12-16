@@ -1,61 +1,95 @@
-# FerroDB v0.2.0 benchmark
+# FerroDB v0.3.0 benchmark
 
-Measured on December 15, 2026. [The release example](../examples/benchmark.rs) and the Studio endpoint both use [the same harness](../src/benchmark.rs). The tables report engine timings on one machine.
-
-## Three-run medians
-
-| Rows | Insert + checkpoint (ms) | INDEX_SCAN (µs) | SEQ_SCAN (µs) | LIMIT 10 (µs) | All IDs (ms) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 32.05 | 22.16 | 513.87 | 39.12 | 0.70 |
-| 10,000 | 297.92 | 39.22 | 6,812.61 | 53.70 | 9.07 |
-| 50,000 | 1,533.37 | 73.74 | 41,719.70 | 90.06 | 55.63 |
-
-The first pair of reads retrieves exactly one label by either the primary key or a copy of it in a regular column. The second pair requests different numbers of output rows. The limited query visits and returns 10 IDs at every size. The unrestricted one visits and returns N IDs. Its time includes building the larger result in memory.
-
-| Rows | Index P50 / P95 (µs) | Sequential P50 / P95 (µs) | Sequential / index mean latency |
-| ---: | ---: | ---: | ---: |
-| 1,000 | 18.80 / 48.10 | 511.00 / 613.50 | 23.19× |
-| 10,000 | 37.60 / 58.30 | 6,578.40 / 8,201.90 | 173.71× |
-| 50,000 | 63.90 / 169.50 | 39,597.10 / 56,639.60 | 565.74× |
-
-Each timing column is the median of three independent run summaries. The ratio divides the unrounded median of the sequential means by the unrounded median of the index means. Percentiles use nearest ranks 16 and 31 of 32 samples per run, then take the median of each statistic across runs. Studio reports one run.
-
-## Workload
-
-- Windows 11 x86-64 build 26300, Intel Core 9 270H with 20 logical processors, Rust 1.99.0 MSVC release profile. Each run uses a fresh database on the host temporary volume, a 64-frame buffer pool, 4,096-byte pages and order 128. Studio defaults to order 6 for newly created user tables.
-- The write timer starts after schema creation, its checkpoint and generation of SQL strings. Ascending keys run from 0 through N − 1. Each 500-row statement commits separately and synchronizes the WAL. The timer covers parsing, execution, automatic maintenance and a final manual checkpoint.
-- Each read pair has two warm-ups and 32 measured repetitions, alternating which query comes first. Point keys use `(7919 * i + 37) % N` for zero-based pair index i including warm-ups. The harness checks the actual plan, the expected label, identical rows, and scan counts of 1 and N. The LIMIT pair also checks output length, boundary values and scan counts.
-- Read timers cover `Database::execute`, including parsing, planning, execution and result construction. They exclude transport, browser work and assertions. The process and OS caches stay enabled with no cache reset between probes. The input distribution is deterministic and there is a single client.
-- These are warm-workload measurements. Large ratios reflect a selective query on a clustered primary key. Cold reads, concurrent clients, random writes, broad ranges and larger records need separate measurements. Earlier versions used different commit and measurement policies.
-
-```sql
-CREATE TABLE events (id INT PRIMARY KEY, mirror INT, label TEXT);
-SELECT label FROM events WHERE id = 37;
-SELECT label FROM events WHERE mirror = 37;
-SELECT id FROM events LIMIT 10;
-SELECT id FROM events;
-```
-
-## Individual runs
-
-Write times are in milliseconds. Every other time in this table is in microseconds. I and S denote the primary-key and sequential probes.
-
-| Run | Rows | Write | I mean | S mean | I P50 | I P95 | S P50 | S P95 | LIMIT 10 | All IDs |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 1,000 | 32.0460 | 22.1625 | 513.8688 | 18.8000 | 52.0000 | 511.0000 | 579.7000 | 25.8969 | 703.5375 |
-| 1 | 10,000 | 279.8439 | 37.9125 | 6,431.5813 | 37.6000 | 57.6000 | 6,268.4000 | 7,287.9000 | 53.6969 | 9,072.1188 |
-| 1 | 50,000 | 1,533.3718 | 68.4188 | 41,719.7000 | 59.8000 | 131.8000 | 39,597.1000 | 54,349.8000 | 76.3219 | 54,465.6094 |
-| 2 | 1,000 | 32.4353 | 22.4688 | 568.7281 | 20.1000 | 31.9000 | 532.8000 | 718.5000 | 39.1219 | 824.3344 |
-| 2 | 10,000 | 306.9717 | 39.2188 | 6,812.6063 | 35.8000 | 58.3000 | 6,578.4000 | 8,201.9000 | 49.3625 | 8,446.1906 |
-| 2 | 50,000 | 1,528.9786 | 73.7438 | 41,227.4406 | 68.1000 | 169.5000 | 38,453.9000 | 57,551.3000 | 90.4031 | 55,630.6625 |
-| 3 | 1,000 | 31.0493 | 21.5156 | 512.3156 | 17.8000 | 48.1000 | 503.9000 | 613.5000 | 43.2875 | 695.1781 |
-| 3 | 10,000 | 297.9189 | 44.7125 | 8,455.1281 | 41.4000 | 83.9000 | 7,734.9000 | 12,619.3000 | 62.6531 | 9,415.9844 |
-| 3 | 50,000 | 1,566.9423 | 74.0438 | 43,503.8031 | 63.9000 | 207.9000 | 41,708.9000 | 56,639.6000 | 90.0594 | 59,610.0063 |
-
-## Reproduce
-
-Run the following command three times from the repository root. Each invocation emits one JSON object per size with timings, percentiles, plan ratio and observed scan counts.
+Measured on December 16, 2026 on Windows 11 (10.0.26300), Intel Core 9 270H, x86-64, Rust 1.99.0, release profile. Each of three independent runs opened a fresh temporary database per size with order 128, 64 cache frames (256 KiB) and one client. The [CLI example](../examples/benchmark.rs) and Studio use the [same harness](../src/benchmark.rs).
 
 ```sh
 cargo run --release --locked --example benchmark
 ```
+
+## Secondary index and primary lookup
+
+| Rows | Scan B (µs) | Secondary + lookup (µs) | Scan B / lookup | Rows examined |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 429.59 | 17.14 | 25.06× | 1,000 / 1 |
+| 10,000 | 4,354.32 | 49.54 | 87.90× | 10,000 / 1 |
+| 50,000 | 24,144.57 | 64.85 | 372.33× | 50,000 / 1 |
+
+Each key appears once in each of `id`, `mirror` and `probe`. The harness builds `idx_events_probe ON events(probe)` and checkpoints outside the timers. It alternates `SELECT label FROM events WHERE mirror = K` (Scan B) and the same projection filtered by `probe = K`. The first must use SEQ_SCAN. The second must use SECONDARY_INDEX_SCAN, including the primary lookup for the row. Both must return exactly `event-K`. The ratio divides the two unrounded median latencies. It describes a selective equality predicate, with no claim about duplicate-heavy or broad ranges.
+
+## Primary probes, insertion and limits
+
+| Rows | Insert + checkpoint (ms) | PK (µs) | Scan A (µs) | LIMIT 10 (µs) | All IDs (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 24.49 | 10.53 | 311.04 | 17.12 | 0.38 |
+| 10,000 | 169.49 | 19.18 | 2,866.95 | 26.45 | 3.65 |
+| 50,000 | 627.25 | 32.65 | 16,961.10 | 39.59 | 19.83 |
+
+Before secondary construction, Scan A uses the unindexed mirror and the primary probe uses `id`. The two scan baselines belong to separate phases. Cache state and adjacent work can differ. Each phase checks its own matching result and scan counts. PK probes visit one row. Both sequential probes examine every row.
+
+| Rows | PK P50 (µs) | PK P95 (µs) | Scan A P50 (µs) | Scan A P95 (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 8.90 | 17.80 | 279.40 | 477.40 |
+| 10,000 | 17.70 | 33.20 | 2,808.30 | 3,072.00 |
+| 50,000 | 33.50 | 48.80 | 16,061.30 | 22,059.60 |
+
+Insert batches contain 500 rows each with integer ID, two copies, `bucket = id % 100` and a text label. Timing starts after building the SQL strings and includes parsing, execution, a WAL commit and sync per batch, and the final checkpoint. It excludes schema setup and secondary-index construction. The two ID queries visit and return ten or all rows respectively, including result allocation. Their output sizes differ.
+
+## Joins and groups
+
+| Operator | Input rows | Result rows | Elapsed (ms) |
+| ---: | ---: | ---: | ---: |
+| HashJoin | 10,000 + 100 | 10,000 | 10.230 |
+| HashAggregate | 10,000 | 100 | 5.616 |
+
+```sql
+SELECT e.id, b.id FROM events e INNER JOIN buckets b ON e.bucket = b.id;
+SELECT bucket, COUNT(*), SUM(id) FROM events GROUP BY bucket;
+```
+
+The 100 dimension rows are created and checkpointed outside the timers. The harness checks the physical plan, alternates the two statements and validates every returned key after timing. For bucket `b`, each group must have 100 rows and a sum of `495000 + 100b`. The join builds its hash table on the smaller input and returns pairs for all 10,000 events. Both figures include materializing the result. These queries perform different work, so their timings are reported separately.
+
+## Measurement boundaries
+
+Each read pair has two discarded warm-up pairs followed by 32 measured pairs, alternating the first query. Point keys follow `(7919i + 37) mod N`. A monotonic Rust `Instant` surrounds `Database::execute`. It includes parsing, planning, page access, filtering and output construction. Assertions, HTTP serialization and rendering are outside the interval. P50 and P95 are nearest ranks 16 and 31 of 32 observations. Summary cells are medians across three per-run means, per-run percentiles or batch write totals as appropriate.
+
+Neither the buffer pool nor the OS file cache is cleared between probes. These are warmed, single-client measurements. They do not measure cold device latency, concurrent workloads, index maintenance during the bulk load or sustained throughput. The data schema differs from v0.2. Absolute times across versions are not directly comparable.
+
+## Per-run measurements
+
+Values below are rounded to two decimal places. A dash marks an operator measured only at 10,000 rows.
+
+| Run | Rows | Insert (ms) | PK (µs) | Scan A (µs) | LIMIT (µs) | All (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,000 | 24.49 | 11.43 | 311.04 | 20.52 | 382.89 |
+| 1 | 10,000 | 138.59 | 18.65 | 2,866.95 | 26.77 | 3,495.07 |
+| 1 | 50,000 | 626.72 | 30.88 | 16,961.10 | 39.59 | 19,827.17 |
+| 2 | 1,000 | 26.47 | 10.53 | 314.14 | 17.12 | 423.72 |
+| 2 | 10,000 | 169.49 | 20.29 | 2,831.59 | 25.44 | 3,645.92 |
+| 2 | 50,000 | 839.70 | 44.14 | 22,564.80 | 44.38 | 25,346.79 |
+| 3 | 1,000 | 18.25 | 8.80 | 268.79 | 13.73 | 333.32 |
+| 3 | 10,000 | 187.15 | 19.18 | 2,913.27 | 26.45 | 3,797.24 |
+| 3 | 50,000 | 627.25 | 32.65 | 16,254.11 | 37.16 | 19,738.98 |
+
+| Run | Rows | Scan B (µs) | Secondary (µs) | Join (µs) | Group (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,000 | 429.59 | 17.14 | — | — |
+| 1 | 10,000 | 4,902.59 | 49.54 | 10,229.52 | 5,414.72 |
+| 1 | 50,000 | 24,560.12 | 64.85 | — | — |
+| 2 | 1,000 | 440.71 | 20.55 | — | — |
+| 2 | 10,000 | 4,354.32 | 49.87 | 10,935.41 | 6,071.17 |
+| 2 | 50,000 | 24,144.57 | 68.31 | — | — |
+| 3 | 1,000 | 368.22 | 15.13 | — | — |
+| 3 | 10,000 | 4,335.06 | 43.60 | 10,037.97 | 5,616.19 |
+| 3 | 50,000 | 23,016.60 | 60.57 | — | — |
+
+| Run | Rows | PK P50 (µs) | PK P95 (µs) | Scan A P50 (µs) | Scan A P95 (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,000 | 8.90 | 17.80 | 279.40 | 477.40 |
+| 1 | 10,000 | 17.70 | 30.60 | 2,808.30 | 3,072.00 |
+| 1 | 50,000 | 33.50 | 48.80 | 16,012.60 | 22,059.60 |
+| 2 | 1,000 | 10.50 | 18.30 | 297.40 | 546.00 |
+| 2 | 10,000 | 17.50 | 44.10 | 2,796.20 | 3,024.40 |
+| 2 | 50,000 | 37.10 | 103.60 | 20,935.50 | 36,445.30 |
+| 3 | 1,000 | 8.00 | 13.80 | 246.30 | 358.80 |
+| 3 | 10,000 | 17.70 | 33.20 | 2,859.80 | 3,460.00 |
+| 3 | 50,000 | 33.50 | 46.80 | 16,061.30 | 17,615.30 |

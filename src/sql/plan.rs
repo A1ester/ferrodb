@@ -3,50 +3,15 @@
 //! on each candidate, including any non-key terms.
 use anyhow::Result;
 
-use super::catalog::{Row, Scalar, Table};
+use super::catalog::{Index, Row, Scalar, Table};
 use super::lexer::Op;
 use super::parser::Expr;
+use crate::btree::key;
+use crate::storage::PageId;
 
 type Interval = (i64, i64);
 
-impl Expr<String> {
-    fn bind(self, table: &Table) -> Result<Expr<usize>> {
-        let bind_all = |terms: Vec<Self>| {
-            terms
-                .into_iter()
-                .map(|item| item.bind(table))
-                .collect::<Result<Vec<_>>>()
-        };
-        Ok(match self {
-            Self::Compare(name, op, value) => {
-                let i = table.index(&name)?;
-                Expr::Compare(i, op, value.coerce(&table.columns[i])?)
-            }
-            Self::And(v) => Expr::And(bind_all(v)?),
-            Self::Or(v) => Expr::Or(bind_all(v)?),
-        })
-    }
-}
-
 impl Expr<usize> {
-    fn matches(&self, row: &Row) -> bool {
-        match self {
-            Self::And(terms) => terms.iter().all(|term| term.matches(row)),
-            Self::Or(terms) => terms.iter().any(|term| term.matches(row)),
-            Self::Compare(index, op, value) => {
-                let cmp = row[*index].compare(value);
-                match op {
-                    Op::Eq => cmp.is_eq(),
-                    Op::Ne => cmp.is_ne(),
-                    Op::Lt => cmp.is_lt(),
-                    Op::Le => cmp.is_le(),
-                    Op::Gt => cmp.is_gt(),
-                    Op::Ge => cmp.is_ge(),
-                }
-            }
-        }
-    }
-
     //None means no usable bound. Some([]) means no key can match.
     fn intervals(&self, key: usize) -> Option<Vec<Interval>> {
         match self {
@@ -66,7 +31,7 @@ impl Expr<usize> {
                     .collect(),
                 Op::Ne => return None,
             }),
-            Self::Compare(..) => None,
+
             Self::And(v) => v
                 .iter()
                 .filter_map(|term| term.intervals(key))
@@ -87,6 +52,7 @@ impl Expr<usize> {
                 }
                 Some(merged)
             }
+            _ => None,
         }
     }
 }
@@ -109,7 +75,134 @@ fn intersect(left: Vec<Interval>, right: Vec<Interval>) -> Vec<Interval> {
     output
 }
 
+pub(super) struct Secondary {
+    pub name: String,
+    pub root: PageId,
+    pub low: Vec<u8>,
+    pub high: Option<Vec<u8>>,
+    pub prefix: usize,
+    pub ordered_by_pk: bool,
+    rows: usize,
+    cost: f64,
+}
+
+impl Expr<usize> {
+    fn conjuncts<'a>(&'a self, terms: &mut Vec<&'a Self>) {
+        if let Self::And(children) = self {
+            for child in children {
+                child.conjuncts(terms);
+            }
+        } else {
+            terms.push(self);
+        }
+    }
+}
+
+impl Secondary {
+    //Equality components delimit a prefix. Intersect every useful lower
+    //and upper bound for the next column; never push across OR or NOT.
+    fn candidate(
+        index: &Index,
+        terms: &[&Expr<usize>],
+        rows: usize,
+        depth: f64,
+        budget: Option<usize>,
+        pk_order: bool,
+    ) -> Option<Self> {
+        let mut low = vec![];
+        let mut high = None;
+        let mut prefix = 0;
+        let mut estimate = rows;
+        let mut range = false;
+        for &col in &index.columns {
+            let eq = terms.iter().find_map(|expr| match expr {
+                Expr::Compare(i, Op::Eq, v) if *i == col && *v != Scalar::Null => Some(v),
+                Expr::IsNull(i, false) if *i == col => Some(&Scalar::Null),
+                _ => None,
+            });
+            if let Some(v) = eq {
+                low.extend(key::encode(std::slice::from_ref(v)));
+                high = key::successor(&low);
+                prefix += 1;
+                estimate = estimate.div_ceil(16);
+                continue;
+            }
+            let base = low.clone();
+            let (mut lower, mut upper) = (false, false);
+            for term in terms {
+                let mut bound = base.clone();
+                match term {
+                    Expr::Compare(i, op @ (Op::Gt | Op::Ge | Op::Lt | Op::Le), v)
+                        if *i == col && *v != Scalar::Null =>
+                    {
+                        bound.extend(key::encode(std::slice::from_ref(v)));
+                        if matches!(op, Op::Gt | Op::Le) {
+                            bound = key::successor(&bound)?;
+                        }
+                        if matches!(op, Op::Gt | Op::Ge) {
+                            low = low.max(bound);
+                            lower = true;
+                        } else {
+                            if high.as_ref().is_none_or(|old| old > &bound) {
+                                high = Some(bound);
+                            }
+                            upper = true;
+                        }
+                    }
+                    Expr::IsNull(i, true) if *i == col => lower = true,
+                    _ => {}
+                }
+            }
+            range = lower || upper;
+            if range {
+                //Every comparison excludes the NULL run, including x < value.
+                let mut null = base;
+                null.extend(key::encode(&[Scalar::Null]));
+                low = low.max(key::successor(&null)?);
+                estimate = estimate.div_ceil(if lower && upper { 8 } else { 3 });
+            }
+            break;
+        }
+        if prefix == 0 && !range {
+            return None;
+        }
+        if high.as_ref().is_some_and(|end| end <= &low) {
+            estimate = 0;
+        }
+        let ordered_by_pk = prefix == index.columns.len();
+        //A primary-order request can stop a sequential cursor early even
+        //when this candidate would need to consume all rows for a sort.
+        let estimated = if pk_order && !ordered_by_pk {
+            estimate
+        } else {
+            estimate.min(budget.unwrap_or(usize::MAX))
+        };
+        //A lookup pays for one seek plus a primary descent per candidate.
+        //Shared upper levels get a lower weight than a random leaf fetch.
+        let cost =
+            depth + estimated as f64 * (1.2 + 0.20 * depth) + 0.01 * index.columns.len() as f64;
+        Some(Self {
+            name: index.name.clone(),
+            root: index.root,
+            low,
+            high,
+            prefix,
+            ordered_by_pk,
+            rows: estimated,
+            cost,
+        })
+    }
+    pub fn detail(&self) -> String {
+        format!(
+            "{} (equality prefix {}, primary key lookup)",
+            self.name, self.prefix
+        )
+    }
+}
+
 pub(super) struct Plan {
+    pub secondary: Option<Secondary>,
+    pub secondary_cost: Option<f64>,
     pub intervals: Option<Vec<Interval>>,
     filter: Option<Expr<usize>>,
     pub cost: f64,
@@ -125,6 +218,15 @@ impl Plan {
         table: &Table,
         filter: Option<Expr<String>>,
         budget: Option<usize>,
+    ) -> Result<Self> {
+        Self::ordered(table, filter, budget, false)
+    }
+
+    pub fn ordered(
+        table: &Table,
+        filter: Option<Expr<String>>,
+        budget: Option<usize>,
+        pk_order: bool,
     ) -> Result<Self> {
         let filter = filter.map(|term| term.bind(table)).transpose()?;
         let bounds = filter.as_ref().and_then(|term| term.intervals(table.key));
@@ -178,7 +280,25 @@ impl Plan {
         } else {
             (seq_cost, prefix(rows))
         };
+        let mut terms = vec![];
+        if let Some(expr) = &filter {
+            expr.conjuncts(&mut terms);
+        }
+        let candidate = table
+            .indexes
+            .iter()
+            .filter_map(|index| Secondary::candidate(index, &terms, rows, depth, budget, pk_order))
+            .min_by(|a, b| a.cost.total_cmp(&b.cost));
+        let secondary_cost = candidate.as_ref().map(|c| c.cost);
+        let secondary = candidate.filter(|c| c.cost < cost);
+        let (intervals, cost, estimated_rows, filtered_rows) = if let Some(c) = &secondary {
+            (None, c.cost, c.rows, c.rows.min(matches))
+        } else {
+            (intervals, cost, estimated_rows, filtered_rows)
+        };
         Ok(Self {
+            secondary,
+            secondary_cost,
             intervals,
             filter,
             cost,
@@ -190,7 +310,9 @@ impl Plan {
     }
 
     pub fn name(&self) -> &'static str {
-        if self.intervals.is_some() {
+        if self.secondary.is_some() {
+            "SECONDARY_INDEX_SCAN"
+        } else if self.intervals.is_some() {
             "INDEX_SCAN"
         } else {
             "SEQ_SCAN"

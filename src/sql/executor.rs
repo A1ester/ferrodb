@@ -9,7 +9,7 @@ use super::catalog::{encode, primary_key, Row, Scalar, Table};
 use super::parser::{Expr, Select, SelectMode, Statement};
 use super::plan::Plan;
 use super::{Database, Operator, QueryResult};
-use crate::btree::BPlusTree;
+use crate::btree::{BPlusTree, SecondaryTree};
 use crate::storage::BufferPool;
 
 impl Database {
@@ -45,14 +45,28 @@ impl Database {
             Statement::Describe(name) => {
                 let t = self.catalog.get(&name)?;
                 let mut result = QueryResult::new("DESCRIBE", Some(&t.name));
-                result.columns = vec!["column".into(), "type".into(), "primary".into()];
+                result.columns = vec![
+                    "column".into(),
+                    "type".into(),
+                    "primary".into(),
+                    "not_null".into(),
+                ];
                 result.rows = t
                     .columns
                     .iter()
-                    .map(|c| vec![json!(c.name), json!(c.kind.name()), json!(c.primary)])
+                    .map(|c| {
+                        vec![
+                            json!(c.name),
+                            json!(c.kind.name()),
+                            json!(c.primary),
+                            json!(c.not_null),
+                        ]
+                    })
                     .collect();
                 Ok(result)
             }
+            Statement::CreateIndex(name, table, columns) => self.create_index(name, table, columns),
+            Statement::DropIndex(name) => self.drop_index(&name),
             Statement::Create(name, columns) => {
                 let id = name.to_ascii_lowercase();
                 ensure!(
@@ -71,6 +85,7 @@ impl Database {
                         root: tree.root,
                         order: self.order,
                         rows: 0,
+                        indexes: Vec::new(),
                     },
                 );
                 Ok(result)
@@ -78,6 +93,9 @@ impl Database {
             Statement::Drop(name) => {
                 let table = self.catalog.get(&name)?;
                 let result = QueryResult::new("DROP_TABLE", Some(&table.name));
+                for idx in &table.indexes {
+                    SecondaryTree::open(idx.root, table.order).destroy(&mut self.pool)?;
+                }
                 BPlusTree::open(table.root, table.order).destroy(&mut self.pool)?;
                 self.catalog.0.remove(&name.to_ascii_lowercase());
                 Ok(result)
@@ -89,6 +107,7 @@ impl Database {
                 for row in rows {
                     let values = table.check_row(row)?;
                     tree.insert(&mut self.pool, table.row_key(&values)?, encode(&values)?)?;
+                    table.maintain(&mut self.pool, None, Some(&values))?;
                     result.affected += 1;
                 }
                 table.rows = table
@@ -98,6 +117,7 @@ impl Database {
                 table.root = tree.root;
                 Ok(result)
             }
+            Statement::Select(select) if select.is_relational() => self.relational(select),
             Statement::Select(select) => self.select(select),
             Statement::Update(name, assignments, filter) => {
                 self.modify(&name, filter, Some(assignments))
@@ -117,17 +137,22 @@ impl Database {
                 .map(|name| table.index(name))
                 .collect::<Result<_>>()?
         };
-        let sort = select
+        let requested = select
             .order
             .map(|(name, desc)| table.index(&name).map(|i| (i, desc)))
-            .transpose()?
-            .filter(|&order| order != (table.key, false));
+            .transpose()?;
+        let pk_order = requested == Some((table.key, false));
+        let mut sort = requested.filter(|_| !pk_order);
         let budget = if sort.is_none() || select.limit == Some(0) {
             select.limit
         } else {
             None
         };
-        let plan = Plan::bind(table, select.filter, budget)?;
+        let plan = Plan::ordered(table, select.filter, budget, pk_order)?;
+        //Only a fully fixed secondary tuple is ordered by its PK suffix.
+        if pk_order && plan.secondary.as_ref().is_some_and(|s| !s.ordered_by_pk) {
+            sort = requested;
+        }
         let mut result = QueryResult::for_plan(table, &plan);
         let mut metrics = Metrics::default();
         let mode = select.mode;
@@ -171,7 +196,14 @@ impl Database {
         if mode == SelectMode::Query {
             result.columns = projection
                 .iter()
-                .map(|&i| table.columns[i].name.clone())
+                .enumerate()
+                .map(|(k, &i)| {
+                    select
+                        .aliases
+                        .get(k)
+                        .and_then(Clone::clone)
+                        .unwrap_or_else(|| table.columns[i].name.clone())
+                })
                 .collect();
         } else {
             result.columns = [
@@ -196,7 +228,7 @@ impl Database {
                 json!(table.name),
                 json!(operator.estimated_rows),
                 json!(plan.cost),
-                Value::String(access),
+                Value::String(plan.secondary.as_ref().map_or(access, |s| s.detail())),
                 json!(plan.seq_cost),
                 json!(plan.index_cost),
             ];
@@ -210,6 +242,10 @@ impl Database {
                     json!(operator.pages),
                     json!(operator.elapsed_us),
                 ]);
+            }
+            if let Some(cost) = plan.secondary_cost {
+                result.columns.push("secondary_cost".into());
+                row.push(json!(cost));
             }
             result.rows.push(row);
         }
@@ -232,7 +268,7 @@ impl Database {
         for (name, value) in changes.unwrap_or_default() {
             let i = table.index(&name)?;
             ensure!(touched.insert(i), "duplicate assignment to column {name}");
-            assignments.push((i, value.coerce(&table.columns[i])?));
+            assignments.push((i, value.checked(&table.columns[i])?));
         }
 
         //Snapshot just keys before rebalancing so moving records cannot be visited twice.
@@ -247,18 +283,21 @@ impl Database {
             "duplicate primary key: one key assigned to multiple rows"
         );
         for key in keys {
+            let bytes = tree
+                .get(&mut self.pool, key)?
+                .context("missing row during mutation")?;
+            let old = table.decode(key, &bytes)?;
             if delete {
+                table.maintain(&mut self.pool, Some(&old), None)?;
                 ensure!(tree.delete(&mut self.pool, key)?, "missing key {key}");
             } else {
-                let bytes = tree
-                    .get(&mut self.pool, key)?
-                    .context("missing row during update")?;
-                let mut row = table.decode(key, &bytes)?;
+                let mut row = old.clone();
                 for (i, value) in &assignments {
                     row[*i] = value.clone();
                 }
                 let new_key = table.row_key(&row)?;
                 let encoded = encode(&row)?;
+                table.maintain(&mut self.pool, Some(&old), Some(&row))?;
                 if key == new_key {
                     tree.update(&mut self.pool, key, encoded)?;
                 } else {
@@ -306,36 +345,41 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn operator(
+    fn node(
         &self,
-        plan: &Plan,
         mode: SelectMode,
-        sort: bool,
-        limit: Option<usize>,
+        name: &str,
+        estimated_rows: usize,
+        actual: usize,
+        elapsed: Duration,
+        child: Option<Operator>,
     ) -> Operator {
         let executed = mode != SelectMode::Explain;
-        let node =
-            |name: &str, estimated_rows, actual, elapsed: Duration, child: Option<Operator>| {
-                Operator {
-                    name: name.into(),
-                    estimated_rows,
-                    actual_rows: executed.then_some(actual),
-                    pages: executed.then_some(self.pages),
-                    elapsed_us: (mode == SelectMode::Analyze)
-                        .then_some(elapsed.as_secs_f64() * 1e6),
-                    children: child.into_iter().collect(),
-                }
-            };
-        let mut op = node(
+        Operator {
+            name: name.into(),
+            details: None,
+            estimated_rows,
+            actual_rows: executed.then_some(actual),
+            pages: executed.then_some(self.pages),
+            elapsed_us: (mode == SelectMode::Analyze).then_some(elapsed.as_secs_f64() * 1e6),
+            children: child.into_iter().collect(),
+        }
+    }
+
+    fn input(&self, plan: &Plan, mode: SelectMode) -> Operator {
+        let mut op = self.node(
+            mode,
             plan.name(),
             plan.estimated_rows,
             self.scan.scanned,
             self.scan.read,
             None,
         );
-        let mut elapsed = self.scan.read + self.scan.filter;
+        op.details = plan.secondary.as_ref().map(|s| s.detail());
+        let elapsed = self.scan.read + self.scan.filter;
         if plan.has_filter() {
-            op = node(
+            op = self.node(
+                mode,
                 "Filter",
                 plan.filtered_rows,
                 self.scan.matched,
@@ -343,20 +387,32 @@ impl Metrics {
                 Some(op),
             );
         }
+        op
+    }
+
+    fn operator(
+        &self,
+        plan: &Plan,
+        mode: SelectMode,
+        sort: bool,
+        limit: Option<usize>,
+    ) -> Operator {
+        let mut op = self.input(plan, mode);
+        let mut elapsed = self.scan.read + self.scan.filter;
         let output = plan.filtered_rows.min(limit.unwrap_or(usize::MAX));
         if sort {
             elapsed = self.sort;
             let name = if limit.is_some() { "Top-N" } else { "Sort" };
-            op = node(name, output, self.output, elapsed, Some(op));
+            op = self.node(mode, name, output, self.output, elapsed, Some(op));
         }
         let project = if limit.is_some() {
             elapsed + self.project
         } else {
             self.total
         };
-        op = node("Project", output, self.output, project, Some(op));
+        op = self.node(mode, "Project", output, self.output, project, Some(op));
         if limit.is_some() {
-            op = node("Limit", output, self.output, self.total, Some(op));
+            op = self.node(mode, "Limit", output, self.output, self.total, Some(op));
         }
         op
     }
@@ -373,12 +429,27 @@ fn scan<'a>(
     timed: bool,
 ) -> impl Iterator<Item = Result<Row>> + 'a {
     let ranges = plan.intervals.as_deref().unwrap_or(&[(i64::MIN, i64::MAX)]);
-    let mut cursor = tree.ranges(pool, ranges.iter().copied());
+    let mut cursor: Box<dyn Iterator<Item = Result<Row>> + 'a> =
+        if let Some(access) = &plan.secondary {
+            let secondary = SecondaryTree::open(access.root, table.order);
+            Box::new(secondary.cursor(
+                pool,
+                &access.low,
+                access.high.as_deref(),
+                move |pages, key| {
+                    let bytes = tree.get(pages, key)?.context("dangling secondary index")?;
+                    table.decode(key, &bytes)
+                },
+            ))
+        } else {
+            Box::new(tree.ranges(pool, ranges.iter().copied()).map(move |item| {
+                let (key, bytes) = item?;
+                table.decode(key, &bytes)
+            }))
+        };
     std::iter::from_fn(move || loop {
         let start = timed.then(Instant::now);
-        let next = cursor
-            .next()
-            .map(|value| value.and_then(|(key, bytes)| table.decode(key, &bytes)));
+        let next = cursor.next();
         if let Some(start) = start {
             stats.read += start.elapsed();
         }
@@ -400,6 +471,36 @@ fn scan<'a>(
         stats.matched += 1;
         return Some(Ok(row));
     })
+}
+
+//Relational operators consume the same access paths and residual predicates.
+pub(super) fn read_input(
+    pool: &mut BufferPool,
+    table: &Table,
+    plan: &Plan,
+    mode: SelectMode,
+) -> Result<(Vec<Row>, Operator, usize)> {
+    let mut metrics = Metrics::default();
+    let mut rows = vec![];
+    if mode != SelectMode::Explain {
+        let before = pool.page_visits();
+        let tree = BPlusTree::open(table.root, table.order);
+        rows = scan(
+            pool,
+            &tree,
+            table,
+            plan,
+            &mut metrics.scan,
+            mode == SelectMode::Analyze,
+        )
+        .collect::<Result<_>>()?;
+        metrics.pages = pool.page_visits() - before;
+    }
+    let mut input = metrics.input(plan, mode);
+    if input.details.is_none() {
+        input.details = Some(table.name.clone());
+    }
+    Ok((rows, input, metrics.scan.scanned))
 }
 
 fn project(
@@ -428,7 +529,7 @@ fn project(
 }
 
 //Rows in one ranking all use the same bound column and direction. Input
-//position preserves ascending primary-key order for equal sort keys.
+//position preserves the chosen access order for equal sort keys.
 struct Ranked {
     row: Row,
     column: usize,

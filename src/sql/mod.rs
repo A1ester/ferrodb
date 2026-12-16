@@ -6,20 +6,25 @@
 
 mod catalog;
 mod executor;
+mod index;
 mod lexer;
 mod parser;
 mod plan;
+mod predicate;
+mod relational;
 
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{ensure, Result};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Value as Json};
 
 use crate::btree::BPlusTree;
 use crate::storage::BufferPool;
-use catalog::{encode, Catalog};
+use catalog::Catalog;
+pub use catalog::Scalar;
+pub use catalog::Scalar as Value;
 use parser::Statement;
 
 /// A node's measured time and logical page visits include its descendants.
@@ -27,6 +32,7 @@ use parser::Statement;
 #[derive(Debug, Serialize)]
 pub struct Operator {
     pub name: String,
+    pub details: Option<String>,
     pub estimated_rows: usize,
     pub actual_rows: Option<usize>,
     pub pages: Option<u64>,
@@ -42,7 +48,7 @@ pub struct QueryResult {
     pub operator: Option<Operator>,
     pub visited_pages: Vec<u32>,
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: Vec<Vec<Json>>,
     pub affected: usize,
     pub elapsed_us: u64,
     pub elapsed_ms: f64,
@@ -90,17 +96,19 @@ impl Database {
         })
     }
 
-    pub fn schema(&self) -> Value {
-        Value::Array(
+    pub fn schema(&self) -> Json {
+        Json::Array(
             self.catalog
                 .0
                 .values()
-                .map(|table| json!({"name":table.name,"rows":table.rows,"order":table.order,"columns":table.columns}))
+                .map(|table| json!({"name":table.name,"rows":table.rows,"order":table.order,"columns":table.columns,
+                    "indexes": table.indexes.iter().map(|idx|json!({"name":idx.name,"root":idx.root.0,
+                        "columns":idx.columns.iter().map(|&i| &table.columns[i].name).collect::<Vec<_>>()})).collect::<Vec<_>>() }))
                 .collect(),
         )
     }
 
-    pub fn inspect(&mut self, table: &str) -> Result<Value> {
+    pub fn inspect(&mut self, table: &str) -> Result<Json> {
         let t = self.catalog.get(table)?;
         BPlusTree::open(t.root, t.order).inspect(&mut self.pool)
     }
@@ -214,7 +222,7 @@ impl Database {
     fn commit(&mut self) -> Result<()> {
         ensure!(self.in_transaction(), "no active transaction");
         if self.catalog_dirty {
-            self.pool.save_catalog(&encode(&self.catalog)?)?;
+            self.pool.save_catalog(&self.catalog.bytes()?)?;
         }
         self.pool.commit()?;
         self.transaction_catalog = None;

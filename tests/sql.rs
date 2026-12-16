@@ -29,12 +29,12 @@ fn catalog_and_ddl_roundtrip() -> Result<()> {
     );
     assert_eq!(
         json!(db.execute("describe NOTES;")?.rows),
-        json!([["title", "TEXT", false], ["num", "INT", true]])
+        json!([["title", "TEXT", false, false], ["num", "INT", true, true]])
     );
     let schema = db.schema();
     assert_eq!(
         schema[1]["columns"][1],
-        json!({"name":"num","kind":"INT","primary":true})
+        json!({"name":"num","kind":"INT","primary":true,"not_null":true})
     );
     let first_tree = db.inspect("items")?;
     assert!(first_tree["levels"].as_array().unwrap().len() > 1);

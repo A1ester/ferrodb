@@ -26,16 +26,36 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) enum Scalar {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Scalar {
     Int(i64),
     Float(f64),
     Text(String),
+    Null,
 }
 
 impl Scalar {
-    pub fn coerce(self, column: &Column) -> Result<Self> {
+    pub(super) fn kind(&self) -> Option<Kind> {
+        match self {
+            Self::Null => None,
+            Self::Int(_) => Some(Kind::Int),
+            Self::Float(_) => Some(Kind::Float),
+            Self::Text(_) => Some(Kind::Text),
+        }
+    }
+
+    pub(super) fn checked(self, column: &Column) -> Result<Self> {
+        ensure!(
+            self != Self::Null || !(column.primary || column.not_null),
+            "NOT NULL constraint failed: {}",
+            column.name
+        );
+        self.coerce(column)
+    }
+
+    pub(super) fn coerce(self, column: &Column) -> Result<Self> {
         match (column.kind, self) {
+            (_, Self::Null) => Ok(Self::Null),
             (Kind::Int, value @ Self::Int(_)) | (Kind::Text, value @ Self::Text(_)) => Ok(value),
             (Kind::Float, Self::Int(value)) => Ok(Self::Float(value as f64)),
             (Kind::Float, Self::Float(value)) if value.is_finite() => Ok(Self::Float(value)),
@@ -45,6 +65,7 @@ impl Scalar {
 
     pub fn to_json(&self) -> Value {
         match self {
+            Self::Null => Value::Null,
             Self::Int(n) => Value::from(*n),
             Self::Float(n) => Value::from(*n),
             Self::Text(t) => Value::from(t.as_str()),
@@ -53,8 +74,11 @@ impl Scalar {
 
     //Both operands were checked against the same column when binding or
     //decoding. Floating-point values are finite, including signed zero.
-    pub fn compare(&self, other: &Self) -> Ordering {
+    pub(super) fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
             (Self::Int(a), Self::Int(b)) => a.cmp(b),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b).expect("finite FLOAT values"),
             (Self::Text(a), Self::Text(b)) => a.cmp(b),
@@ -68,6 +92,7 @@ pub(super) struct Column {
     pub name: String,
     pub kind: Kind,
     pub primary: bool,
+    pub not_null: bool,
 }
 
 pub(super) fn primary_key(columns: &[Column]) -> Result<usize> {
@@ -96,12 +121,29 @@ pub(super) struct Table {
     pub order: usize,
     pub root: PageId,
     pub rows: usize,
+    pub indexes: Vec<Index>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Index {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub root: PageId,
 }
 
 pub(super) type Row = Vec<Scalar>;
 
 impl Table {
     pub fn index(&self, column: &str) -> Result<usize> {
+        let column = if let Some((qualifier, name)) = column.split_once('.') {
+            ensure!(
+                qualifier.eq_ignore_ascii_case(&self.name),
+                "unknown table: {qualifier}"
+            );
+            name
+        } else {
+            column
+        };
         self.columns
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(column))
@@ -119,7 +161,7 @@ impl Table {
         values
             .into_iter()
             .zip(&self.columns)
-            .map(|(v, c)| v.coerce(c))
+            .map(|(v, c)| v.checked(c))
             .collect()
     }
 
@@ -138,6 +180,7 @@ impl Table {
         );
         for (item, column) in values.iter().zip(&self.columns) {
             let valid = match (item, column.kind) {
+                (Scalar::Null, _) => !column.not_null && !column.primary,
                 (Scalar::Int(_), Kind::Int) | (Scalar::Text(_), Kind::Text) => true,
                 (Scalar::Float(n), Kind::Float) => n.is_finite(),
                 _ => false,
@@ -166,21 +209,100 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Catalog(pub BTreeMap<String, Table>);
 
+//0xff cannot start a bincode varint map length. Row tags 0..=2 are unchanged.
+const SIGNATURE: &[u8] = b"\xffFCT3";
+
+#[derive(Deserialize)]
+struct OldColumn {
+    name: String,
+    kind: Kind,
+    primary: bool,
+}
+#[derive(Deserialize)]
+struct OldTable {
+    name: String,
+    columns: Vec<OldColumn>,
+    key: usize,
+    order: usize,
+    root: PageId,
+    rows: usize,
+}
+
 impl Catalog {
+    pub fn bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = SIGNATURE.to_vec();
+        bytes.extend(encode(self)?);
+        Ok(bytes)
+    }
+
+    fn from_legacy(bytes: &[u8]) -> Result<Self> {
+        let tables: BTreeMap<String, OldTable> = decode(bytes).context("invalid legacy catalog")?;
+        Ok(Self(
+            tables
+                .into_iter()
+                .map(|(id, t)| {
+                    (
+                        id,
+                        Table {
+                            name: t.name,
+                            columns: t
+                                .columns
+                                .into_iter()
+                                .map(|c| Column {
+                                    name: c.name,
+                                    kind: c.kind,
+                                    primary: c.primary,
+                                    not_null: c.primary,
+                                })
+                                .collect(),
+                            key: t.key,
+                            order: t.order,
+                            root: t.root,
+                            rows: t.rows,
+                            indexes: vec![],
+                        },
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     pub fn load(pool: &mut BufferPool) -> Result<Self> {
         let bytes = pool.load_catalog()?;
         if bytes.is_empty() {
             return Ok(Self::default());
         }
-        let catalog: Self = decode(&bytes).context("invalid catalog encoding")?;
+        let catalog: Self = match bytes.strip_prefix(SIGNATURE) {
+            Some(data) => decode(data).context("invalid catalog encoding")?,
+            None => Self::from_legacy(&bytes)?,
+        };
+        let mut names = HashSet::new();
+        let mut roots = HashSet::new();
         for (name, table) in &catalog.0 {
             ensure!(
                 name == &table.name.to_ascii_lowercase()
                     && table.key == primary_key(&table.columns)?
+                    && table.columns[table.key].not_null
                     && table.root.0 != 0
+                    && roots.insert(table.root.0)
                     && (4..=128).contains(&table.order),
                 "invalid metadata for {name}"
             );
+            for index in &table.indexes {
+                let mut seen = HashSet::new();
+                ensure!(
+                    names.insert(index.name.to_ascii_lowercase())
+                        && index.root.0 != 0
+                        && roots.insert(index.root.0)
+                        && !index.columns.is_empty()
+                        && index
+                            .columns
+                            .iter()
+                            .all(|&c| c < table.columns.len() && seen.insert(c)),
+                    "invalid index metadata for {}",
+                    index.name
+                );
+            }
         }
         Ok(catalog)
     }

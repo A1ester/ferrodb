@@ -126,6 +126,14 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .column-row { color: var(--secondary); padding: 3px 8px 3px 5px; min-height: 25px; font-size: 12px; border-radius: 3px }
 .column-row i { width: 13px; height: 13px }
 .column-row i[data-icon=column] { color: var(--faint) }
+.indexes summary { font-size: 12px; margin: 2px 0; padding: 4px 8px 4px 5px; color: var(--secondary); font-weight: 600; cursor: pointer }
+.indexes summary::marker { color: var(--muted) }
+.indexes .count { float: right }
+.index-entry { width: 100%; padding: 4px 5px; justify-content: flex-start; align-items: start; text-align: left; font-size: 12px }
+.index-entry i { width: 13px; height: 13px; margin-top: 2px; color: var(--muted) }
+.index-entry span, .index-entry small { white-space: normal; overflow-wrap: anywhere }
+.index-entry small { display: block; font: 11px/1.5 var(--mono); color: var(--muted) }
+.index-entry[aria-pressed=true], .index-entry[aria-pressed=true] i { color: var(--brand) }
 .no-objects { color: var(--muted); font-size: 12px; padding: 10px 8px; line-height: 1.6 }
 .no-objects button { color: var(--brand); margin-top: 6px; margin-left: -6px }
 .side-footer { border-top: 1px solid var(--line); padding: 9px 15px 12px; font-size: 11px; color: var(--muted) }
@@ -178,6 +186,8 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .snippets span { font-size: 11px; padding-right: 7px }
 .snippets button { font: 11px var(--mono); padding: 2px 7px; min-height: 22px }
 #analyze { color: var(--brand) }
+#analyze i { width: 13px; height: 13px }
+#analyze { color: var(--brand) }
 #position { margin-left: auto; padding: 0 0 0 12px; font: 11px var(--mono) }
 .source { display: flex; min-height: 0; flex: 1; overflow: hidden; font: 14px/var(--leading) var(--mono) }
 #gutter {
@@ -220,6 +230,7 @@ tr:nth-child(even) { background: color-mix(in srgb,var(--panel) 50%,var(--canvas
 tbody tr:hover, tbody tr.chosen td { background: var(--row) }
 tbody tr.chosen td { border-bottom-color: var(--brand-tint) }
 .numeric { text-align: right; font-family: var(--mono) }
+.sql-null { font: italic 11.5px var(--mono); color: var(--muted) }
 th.numeric { font-family: var(--sans) }
 th i { display: inline-block; color: var(--gold); vertical-align: middle }
 .resize-column { position: absolute; right: 0; inset-block: 0; width: 6px; cursor: col-resize; touch-action: none }
@@ -272,6 +283,8 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 #graph:active { cursor: grabbing }
 #tree-empty { pointer-events: none; overflow: auto }
 #tree .legend { border-top: 1px solid var(--line); margin: 0; padding-inline: 13px }
+#index-select { max-width: clamp(175px, 25vw, 320px); text-overflow: ellipsis }
+#tree .tools { flex: none }
 #tip path { fill: var(--brand) }
 #hit-tip path { fill: var(--gold) }
 #topology path { fill: none; stroke: var(--strong); stroke-width: 1.5px }
@@ -298,11 +311,16 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 #plan table { min-width: 0; width: calc(100% - 36px); margin: 16px 18px; border: 1px solid var(--line) }
 #plan td:first-child, #plan th:first-child { width: 30%; text-align: left; font: 12px var(--mono) }
 #plan td { white-space: normal; overflow-wrap: anywhere; line-height: 1.6 }
-#plan table.operators { min-width: 590px }
+#plan table.operators { min-width: 720px }
+#plan .operators :is(td,th):first-child { width: 43% }
 #plan .operators :is(td,th):not(:first-child), .chart :is(td,th):not(:first-child) { text-align: right }
 #plan .operators td, .chart td { font-family: var(--mono); font-size: 12px }
 #plan .operators td:first-child { color: var(--text) }
 #plan .operators td:last-child { color: var(--brand) }
+.operator-label { display: flex; align-items: flex-start; line-height: 1.5 }
+.operator-label .branch-guide { flex: none; white-space: pre; color: var(--faint) }
+.operator-label .physical { color: var(--brand); font-weight: 600 }
+.operator-label small { display: block; color: var(--muted); font: 11.5px/1.5 var(--sans) }
 
 /*Page bytes*/
 #page-id { width: 104px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 4px; font-family: var(--mono) }
@@ -351,6 +369,9 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 .chart .row { justify-content: space-between; margin: 6px 0; font-size: 12px; color: var(--muted) }
 .chart .row strong { color: var(--text); font-family: var(--mono) }
 .chart svg { width: 100%; height: 13px; display: block; background: var(--subtle); border-radius: 2px; margin-bottom: 13px }
+.chart .comparison { margin: 0 0 15px; padding: 0 0 3px; border-bottom: 1px solid var(--line) }
+.chart .comparison .row:first-child { margin-bottom: 12px; font-size: 13px; font-weight: 600; color: var(--text) }
+.chart .comparison .row:first-child strong { color: var(--brand) }
 .chart p { margin: 14px 0 2px; font-size: 12px; color: var(--muted) }
 .chart table { margin-top: 15px; width: 100%; min-width: 500px; border: 1px solid var(--line) }
 .chart :is(td,th):first-child { width: 24%; font: 12px var(--sans); text-align: left; color: var(--secondary) }
@@ -370,7 +391,15 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   .tabs i { display: none }
   .tabs button { padding-inline: 6px; font-size: 11.5px }
 }
+@media (max-width:1140px) {
+  #tree-info { display: none }
+  .snippets button { padding-inline: 5px }
+  #position { display: none }
+}
 @media (max-width:950px) {
+  #tree .tools { flex-wrap: wrap; padding-block: 5px; justify-content: start }
+  #tree .tools .search { margin-left: 0 }
+  #index-select { max-width: 60% }
   .toolbar { height: auto; flex-wrap: wrap; gap: 4px 8px; padding-block: 6px }
   .actions { width: 100%; gap: 5px }
   .actions button { min-height: 27px }
@@ -428,7 +457,7 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   #frames { padding: 12px; gap: 3px }
   #frames button { font-size: 10px }
   .legend { gap: 9px }
-  #tree-info { display: none }
+  #table-select { max-width: 36% }
   .metric { min-width: 33.333%; max-width: 50% }
   #benchmark .metric { flex-basis: 50% }
   #benchmark .tools { gap: 3px }

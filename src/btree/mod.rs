@@ -1,15 +1,19 @@
-//! Persistent B+ trees keyed by signed 64-bit integers.
+//! Persistent B+ trees for signed primary keys and ordered composite keys.
 //!
 //! An internal separator is the minimum key of its right subtree. Only
 //! leaves own row payloads. The caller persists the root ID after mutation.
 
 mod balance;
 mod cursor;
+pub mod key;
 mod page;
+mod secondary;
+mod secondary_page;
 
 pub use cursor::Cursor;
 pub(crate) use page::INLINE_LIMIT;
 pub use page::MAX_VALUE_SIZE;
+pub use secondary::SecondaryTree;
 
 use crate::storage::{BufferPool, PageId};
 use anyhow::{bail, ensure, Context, Result};

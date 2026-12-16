@@ -146,7 +146,7 @@ for (const horizontal of [true, false]) {
   grip.onlostpointercapture = () => grip.classList.remove('resizing');
 }
 
-let tables = [], current = '', view = 'grid', running = false;
+let tables = [], current = '', selectedIndex = '', view = 'grid', running = false;
 let results = [], result, failure, page = 0, filtered = [], filteredText = '';
 let recent = [], dbPath = '', defaultOrder;
 const sql = $('sql');
@@ -198,7 +198,7 @@ function connection(online) {
 }
 
 //The textarea handles selection, IME and accessibility. The layer beneath it only paints tokens.
-const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|SHOW|DESCRIBE|EXPLAIN|ANALYZE|BEGIN|TRANSACTION|COMMIT|ROLLBACK|CHECKPOINT|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|ORDER|BY|ASC|DESC|LIMIT|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
+const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|INDEX|SHOW|DESCRIBE|EXPLAIN|ANALYZE|BEGIN|TRANSACTION|COMMIT|ROLLBACK|CHECKPOINT|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|NOT|IS|NULL|AS|INNER|LEFT|OUTER|JOIN|ON|GROUP|HAVING|COUNT|SUM|AVG|MIN|MAX|ORDER|BY|ASC|DESC|LIMIT|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
 let line = 0;
 function position() {
   const before = sql.value.slice(0, sql.selectionDirection === 'backward' ? sql.selectionStart : sql.selectionEnd);
@@ -279,7 +279,7 @@ function switchDoc(id) {
   if (docs.has(docId)) {
     Object.assign(docs.get(docId), {
       text: sql.value, results, failure, index: results.indexOf(result), view,
-      filter: $('find').value, page, table: current
+      filter: $('find').value, page, table: current, selectedIndex
     });
   }
   docId = id;
@@ -293,6 +293,16 @@ function newDoc(query) {
   switchDoc(serial);
 }
 $('new').onclick = () => newDoc('');
+function indexTemplate(table) {
+  if (!table) return 'CREATE INDEX idx_items_price ON items (price);';
+  const columns = table.columns.filter(col => !col.primary);
+  const column = columns.find(col => !table.indexes.some(idx => idx.columns[0] === col.name)) || columns[0] || table.columns[0];
+  const names = new Set(tables.flatMap(t => t.indexes.map(idx => idx.name.toLowerCase())));
+  const base = 'idx_' + table.name + '_' + column.name;
+  let name = base;
+  for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = base + '_' + suffix;
+  return 'CREATE INDEX ' + name + ' ON ' + table.name + ' (' + column.name + ');';
+}
 async function useTemplate(kind) {
   const table = tableByName(current);
   let key;
@@ -305,6 +315,10 @@ async function useTemplate(kind) {
   const values = table?.columns.map(col => String(col.kind).toUpperCase() === 'TEXT' ? "'text'" : col.primary ? key : 0);
   const templates = {
     select: table ? previewSql(table.name) : 'SELECT * FROM items LIMIT 100;',
+    join: 'SELECT o.id, c.name, o.amount, o.status\nFROM orders o\nINNER JOIN customers c ON c.id = o.customer_id\nORDER BY o.id;',
+    group: 'SELECT c.id, c.name, COUNT(o.id) AS orders, SUM(o.amount) AS revenue\nFROM customers c LEFT JOIN orders o ON c.id = o.customer_id\nGROUP BY c.id, c.name\nHAVING COUNT(o.id) >= 1\nORDER BY revenue DESC, c.id;',
+    index: indexTemplate(table),
+    analyze: "EXPLAIN ANALYZE\nSELECT id, amount FROM orders\nWHERE status = 'Paid' AND amount >= 100\nORDER BY amount DESC;",
     create: 'CREATE TABLE items (\n    id INT PRIMARY KEY,\n    name TEXT,\n    price FLOAT\n);',
     insert: table ? 'INSERT INTO ' + table.name + '\nVALUES (' + values.join(', ') + ');' : "INSERT INTO items VALUES (1, 'Notebook', 8.50);",
     describe: 'DESCRIBE ' + (current || 'items') + ';',
@@ -348,11 +362,54 @@ function remember(statement) {
 
 //Schema and query lifecycle
 const expanded = new Set();
-function selectTable(name) {
+const foldedIndexes = new Set();
+function indexesOf(table) {
+  if (!table) return [];
+  const key = table.columns.find(c => c.primary);
+  return [{name: '', columns: [key.name]}, ...table.indexes];
+}
+function selectTable(name, index = name === current ? selectedIndex : '') {
   current = name || '';
+  const table = tableByName(current);
   $('table-select').value = current;
-  $('order').textContent = 'B+ tree order ' + (tableByName(current)?.order ?? defaultOrder);
+  const select = $('index-select');
+  const indexes = indexesOf(table);
+  selectedIndex = indexes.find(i => i.name === index)?.name || '';
+  select.replaceChildren(...indexes.map(i => new Option((i.name || 'PRIMARY') + ' (' + i.columns.join(', ') + ')', i.name)));
+  select.value = selectedIndex;
+  select.title = select.selectedOptions[0]?.text || '';
+  select.disabled = !table;
+  $('locate-key').placeholder = selectedIndex ? 'Key text or page (P12)' : 'Key or page (P12)';
+  $('order').textContent = 'B+ tree order ' + (table?.order ?? defaultOrder);
   drawTables();
+}
+function indexList(table) {
+  const list = element('details', 'indexes');
+  const indexes = indexesOf(table);
+  const heading = element('summary', '', 'Indexes');
+  heading.append(element('span', 'count', indexes.length));
+  list.append(heading);
+  list.open = !foldedIndexes.has(table.name);
+  list.ontoggle = () => {
+    if (list.open) foldedIndexes.delete(table.name);
+    else foldedIndexes.add(table.name);
+  };
+  for (const index of indexes) {
+    const item = button('', 'tree', () => {
+      selectTable(table.name, index.name);
+      if (mobile.matches) document.body.classList.add('collapsed');
+      tab('tree');
+    }, 'index-entry');
+    const name = index.name || 'PRIMARY';
+    const columns = '(' + index.columns.join(', ') + ')';
+    const text = element('span', '', name);
+    text.append(element('small', '', columns));
+    item.append(text);
+    item.title = name + ' ' + columns + ' · Inspect B+ tree';
+    item.setAttribute('aria-pressed', String(table.name === current && index.name === selectedIndex));
+    list.append(item);
+  }
+  return list;
 }
 function drawTables() {
   const list = $('tables');
@@ -386,12 +443,13 @@ function drawTables() {
     list.append(row);
     if (!open) continue;
     const columns = element('div', 'columns');
-    for (const {name, kind, primary} of table.columns) {
+    for (const {name, kind, primary, not_null} of table.columns) {
       const entry = element('div', 'column-row');
-      entry.title = name + ' ' + kind + (primary ? ' PRIMARY KEY' : '');
-      entry.append(icon(primary ? 'key' : 'column'), element('span', '', name), element('span', 'kind', kind));
+      entry.title = name + ' ' + kind + (primary ? ' PRIMARY KEY' : not_null ? ' NOT NULL' : ' NULL');
+      entry.append(icon(primary ? 'key' : 'column'), element('span', '', name), element('span', 'kind', kind + (!primary && not_null ? ' NN' : '')));
       columns.append(entry);
     }
+    columns.append(indexList(table));
     list.append(columns);
   }
   if (!list.children.length) {
@@ -506,7 +564,7 @@ async function run(explain = false, sample = false) {
   try { await status(target === docs.get(docId) ? last?.table : current, target !== docs.get(docId)); }
   catch (err) { notify('Schema refresh failed. ' + err.message, true); }
   Object.assign(target, {results: output, failure: error, index: output.length - 1, view: next,
-    table: last?.table, filter: '', page: 0});
+    table: last?.table, selectedIndex, filter: '', page: 0});
   await readWal();
   busy(false);
   if (target === docs.get(docId)) {
@@ -523,7 +581,7 @@ $('sample').onclick = () => run(false, true);
 function restoreOutput(doc) {
   results = doc.results || [];
   failure = doc.failure;
-  if (doc.table && tableByName(doc.table)) selectTable(tableByName(doc.table).name);
+  if (doc.table && tableByName(doc.table)) selectTable(tableByName(doc.table).name, doc.selectedIndex);
   $('result-select').replaceChildren(...results.map((r,i) => new Option('Result ' + (i + 1) + ' · ' + r.plan, i)));
   if (results.length) {
     chooseResult(doc.index, doc);
@@ -538,7 +596,7 @@ function restoreOutput(doc) {
 }
 
 function badge(plan) {
-  return element('span', 'badge' + (plan === 'INDEX_SCAN' ? ' index' : ''), plan);
+  return element('span', 'badge' + (plan.endsWith('INDEX_SCAN') ? ' index' : ''), plan);
 }
 function chooseResult(index, saved) {
   result = results[index];
@@ -547,9 +605,10 @@ function chooseResult(index, saved) {
   $('find').value = saved?.filter || '';
   filterRows(saved?.page || 0);
   activity('Success');
+  const count = result.kind === 'analyze' ? result.operator?.actual_rows : result.rows.length;
   $('stats').replaceChildren(
     badge(result.plan), element('span', '', micros(result.elapsed_ms === undefined ? result.elapsed_us : result.elapsed_ms * 1000)),
-    element('span', '', plural(result.rows.length, 'row')), element('span', '', number(result.affected) + ' affected'),
+    element('span', '', result.kind === 'explain' ? 'Plan only' : plural(count ?? result.rows.length, 'row')), element('span', '', number(result.affected) + ' affected'),
     element('span', '', number(result.scanned_rows) + ' scanned'), element('span', '', plural(result.page_reads, 'page read'))
   );
   drawGrid();
@@ -607,7 +666,7 @@ function drawGrid() {
   const schema = table && tableByName(table);
   const numeric = columns.map((name, i) => {
     const column = schema?.columns?.find(c => c.name === name);
-    const isNum = column ? column.kind !== 'TEXT' : typeof rows[0]?.[i] === 'number';
+    const isNum = column ? column.kind !== 'TEXT' : typeof rows.find(row => row[i] != null)?.[i] === 'number';
     const th = element('th', isNum ? 'numeric' : '');
     if (column?.primary) th.append(icon('key'), ' ');
     th.append(name);
@@ -623,9 +682,10 @@ function drawGrid() {
     row.insertCell().textContent = i + 1;
     for (const [j, value] of filtered[i].entries()) {
       const cell = row.insertCell();
-      cell.textContent = cell.title = String(value);
+      cell.textContent = cell.title = value === null ? 'NULL' : String(value);
       cell.tabIndex = 0;
       if (numeric[j]) cell.className = 'numeric';
+      if (value === null) cell.classList.add('sql-null');
     }
   }
   tbody.onclick = event => {
@@ -649,7 +709,7 @@ $('find').oninput = () => {
 };
 $('copy').onclick = async () => {
   const tsv = [result.columns,...filtered].map(row => row.map(value => {
-    const text = String(value);
+    const text = value === null ? 'NULL' : String(value);
     return /[\t\n\r"]/.test(text) ? '"' + text.replaceAll('"','""') + '"' : text;
   }).join('\t')).join('\n');
   try {
@@ -674,7 +734,9 @@ function drawPlan() {
   const trace = element('div', 'trace');
   trace.append(icon('db'), element('span', 'plan-name', result.table || 'Catalog'), icon('arrow'), badge(result.plan));
   const method = result.plan === 'INDEX_SCAN' ? 'Primary key lookup or range scan' :
-    result.plan === 'SEQ_SCAN' ? 'Sequential scan of table rows' : 'Direct operation';
+    result.plan === 'SECONDARY_INDEX_SCAN' ? 'Secondary index scan → primary key lookup' :
+    result.plan === 'SEQ_SCAN' ? 'Sequential scan of table rows' :
+    result.operator ? 'Physical operators · inclusive timings' : 'Direct operation';
   trace.append(element('span', 'muted', method), element('span', 'push'));
   if (explain || result.kind === 'query') trace.append(button('Explain Analyze', 'run', () => run('analyze')));
   if (analyze) trace.append(element('span', 'badge index', 'ANALYZE'));
@@ -689,19 +751,25 @@ function drawPlan() {
     grid.className = 'operators';
     const head = grid.createTHead().insertRow();
     for (const name of ['Operator', 'Est. rows', 'Actual rows', 'Page visits', 'Elapsed']) head.append(element('th','',name));
-    function render(op, depth) {
+    function render(op, prefix = '', branch = '') {
       const row = body.insertRow();
       const cell = row.insertCell();
-      cell.style.paddingLeft = (12 + depth * 19) + 'px';
-      if (depth) cell.append(element('span','muted','└ '));
-      cell.append(op.name);
+      const label = element('span', 'operator-label');
+      if (branch) label.append(element('span', 'branch-guide', prefix + branch));
+      const name = op.name === 'SECONDARY_INDEX_SCAN' ? 'SecondaryIndexScan' : op.name;
+      const text = element('span', '', name);
+      if (['HashJoin', 'NestedLoopJoin', 'Aggregate', 'SecondaryIndexScan'].includes(name)) text.className = 'physical';
+      if (op.details) text.append(element('small', '', op.details));
+      label.append(text);
+      cell.append(label);
       row.insertCell().textContent = number(op.estimated_rows);
       row.insertCell().textContent = measured(op.actual_rows);
       row.insertCell().textContent = measured(op.pages);
       row.insertCell().textContent = explain || op.elapsed_us == null ? '—' : micros(op.elapsed_us);
-      for (const child of op.children) render(child, depth + 1);
+      const indent = prefix + (branch === '├─ ' ? '│  ' : branch ? '   ' : '');
+      op.children.forEach((child,i) => render(child, indent, i === op.children.length - 1 ? '└─ ' : '├─ '));
     }
-    render(result.operator, 0);
+    render(result.operator);
   } else {
     const details = (explain || analyze) && result.rows.length === 1
       ? result.columns.map((c,i) => [c, result.rows[0][i]])
@@ -719,20 +787,39 @@ function drawPlan() {
 //Lay out child subtrees before centering each parent above its descendants.
 let graph, treeVersion = 0, panning, pendingFrame;
 let tx = 0, ty = 0, zoom = 1, fitted = true;
-let graphTable, located, visited = new Set(), previousPage = new Map();
-function layout(data) {
+let graphTable, graphIndex, located, visited = new Set(), previousPage = new Map();
+function layout(data, secondary) {
   const nodes = new Map();
-  const gap = 38;
+  const gap = secondary ? 23 : 38;
+  const measure = document.createElement('canvas').getContext('2d');
+  measure.font = '12px ' + getComputedStyle(document.documentElement).getPropertyValue('--mono');
+  //Stack long tuples in columns. Align leaf centers to keep sibling links horizontal.
+  const heights = data.levels.map(level => secondary ?
+    Math.min(10, level.reduce((n, p) => Math.max(n, p.keys.length), 1)) * 23 + 8 : 32);
+  const centers = [];
+  let height = 0;
+  for (const h of heights) {
+    centers.push(height + 22 + h / 2);
+    height += h + (secondary ? 56 : 74);
+  }
   for (let depth = data.levels.length - 1; depth >= 0; depth--) {
     for (const page of data.levels[depth]) {
       const cells = page.keys.length ? page.keys.map(String) : ['∅'];
-      const widths = cells.map(key => Math.max(30, key.length * 7.5 + 16));
+      const labels = cells.map(key => key.length > 42 ? key.slice(0,26) + '…' + key.slice(-14) : key);
+      const perColumn = secondary ? Math.min(10, cells.length) : 1;
+      const widths = [];
+      for (let i = 0; i < cells.length; i += perColumn) {
+        const block = labels.slice(i, i + perColumn);
+        widths.push(secondary ? Math.ceil(Math.max(...block.map(s => measure.measureText(s).width))) + 18 :
+          Math.max(30, block[0].length * 7.5 + 16));
+      }
       const width = Math.max(52, widths.reduce((a,b) => a + b, 0));
       if (widths.length === 1) widths[0] = width;
       const children = page.children.map(id => nodes.get(id));
       const childWidth = children.reduce((sum, c) => sum + c.span + gap, -gap);
-      nodes.set(page.id, {...page, cells, widths, children, width, childWidth,
-        span: Math.max(width, childWidth), y: depth * 106 + 22});
+      const h = secondary ? perColumn * 23 + 8 : 32;
+      nodes.set(page.id, {...page, cells, labels, widths, perColumn, children, width, height: h, childWidth,
+        span: Math.max(width, childWidth), y: centers[depth] - h / 2});
     }
   }
   function place(node, x) {
@@ -745,7 +832,7 @@ function layout(data) {
   }
   const root = nodes.get(data.root);
   place(root, root.span / 2);
-  return {nodes, width: root.span, height: (data.levels.length - 1) * 106 + 56};
+  return {nodes, width: root.span, height: centers.at(-1) + heights.at(-1)/2 + 2};
 }
 function drawGraph() {
   if (!graph || view !== 'tree') return;
@@ -756,33 +843,38 @@ function drawGraph() {
   const shapes = document.createDocumentFragment();
   const showText = zoom > .12 || graph.nodes.size < 1200;
   for (const node of graph.nodes.values()) {
-    const {x,y,width,cells,widths} = node;
+    const {x,y,width,height,labels,widths,perColumn} = node;
     const left = x - width / 2, right = left + width;
+    const center = y + height / 2;
     if (tx + zoom * (x + node.span / 2 + 40) < 0 || tx + zoom * (x - node.span / 2 - 40) > w) continue;
-    if (ty + zoom * (y + 106) < 0 || ty + zoom * (y - 22) > h) continue;
+    if (ty + zoom * (node.children[0]?.y ?? y + height) < 0 || ty + zoom * (y - 22) > h) continue;
     for (const child of node.children) {
       const hit = previousPage.get(child.id) === node.id;
-      (hit ? highlights : links).append(vector('path', {class: hit ? 'visited' : '', d: 'M' + x + ' ' + (y+32) + 'V' + (y+59) + 'H' + child.x + 'V' + (child.y-19)}));
+      (hit ? highlights : links).append(vector('path', {class: hit ? 'visited' : '', d: 'M' + x + ' ' + (y+height) + 'V' + (y+height+19) + 'H' + child.x + 'V' + (child.y-19)}));
     }
     if (node.next != null) {
       const target = graph.nodes.get(node.next);
       if (target) {
         const hit = previousPage.get(target.id) === node.id;
-        links.append(vector('path', {class: hit ? 'link visited' : 'link', d: 'M' + (right+2) + ' ' + (y+16) + 'H' + (target.x-target.width/2-3)}));
+        links.append(vector('path', {class: hit ? 'link visited' : 'link', d: 'M' + (right+2) + ' ' + center + 'H' + (target.x-target.width/2-3)}));
       }
     }
     if (tx + zoom * right < 0 || tx + zoom * left > w) continue;
     const g = vector('g', {'data-page': node.id, role:'button', tabindex:0, 'aria-label':'Inspect page ' + node.id});
     if (visited.has(node.id)) g.classList.add('visited');
     if (node.id === located) g.classList.add('located');
-    g.append(vector('title', {}, 'Page ' + node.id + ' · ' + cells.join(', ')),
-      vector('rect', {x: left, y, width, height: 32, rx: 5, class: node.leaf ? 'leaf' : 'internal'}));
+    g.append(vector('title', {}, 'Page ' + node.id + ' · ' + node.cells.join(', ')),
+      vector('rect', {x: left, y, width, height, rx: 5, class: node.leaf ? 'leaf' : 'internal'}));
     if (showText) {
       g.append(vector('text', {x, y: y-7, class:'page'}, 'P' + node.id));
       let edge = left;
-      for (let j = 0; j < cells.length; j++) {
-        if (j) g.append(vector('line',{x1:edge,x2:edge,y1:y,y2:y+32}));
-        g.append(vector('text', {x:edge+widths[j]/2, y:y+20}, cells[j]));
+      for (let j = 0; j < widths.length; j++) {
+        if (j) g.append(vector('line',{x1:edge,x2:edge,y1:y,y2:y+height}));
+        for (let k = 0; k < perColumn && j*perColumn+k < labels.length; k++) {
+          const baseline = perColumn === 1 ? center+4 : y+20+k*23;
+          if (k) g.append(vector('line',{x1:edge,x2:edge+widths[j],y1:baseline-16,y2:baseline-16}));
+          g.append(vector('text', {x:edge+widths[j]/2, y:baseline}, labels[j*perColumn+k]));
+        }
         edge += widths[j];
       }
     }
@@ -808,9 +900,10 @@ function fitTree() {
 async function loadTree() {
   const version = ++treeVersion;
   const name = current;
+  const index = selectedIndex;
   $('tree-empty').replaceChildren();
   $('tree-info').textContent = '';
-  const preserve = graphTable === name && graph;
+  const preserve = graphTable === name && graphIndex === index && graph;
   if (!preserve) {
     $('topology').replaceChildren();
     graph = located = null;
@@ -819,11 +912,12 @@ async function loadTree() {
   $('visit-count').hidden = true;
   if (!name) return empty($('tree-empty'),'tree','No indexes yet','Create a table to inspect its primary key.');
   try {
-    const data = await api('btree/' + encodeURIComponent(name));
-    if (version !== treeVersion || view !== 'tree' || name !== current) return;
-    graph = layout(data);
+    const data = await api('btree/' + encodeURIComponent(name) + (index ? '?index=' + encodeURIComponent(index) : ''));
+    if (version !== treeVersion || view !== 'tree' || name !== current || index !== selectedIndex) return;
+    graph = layout(data, !!index);
     graphTable = name;
-    const trace = ['query','analyze'].includes(result?.kind) && result.table && tableByName(result.table)?.name === name;
+    graphIndex = index;
+    const trace = ['query','analyze'].includes(result?.kind);
     //The server emits first visits in order. Highlight consecutive tree pages only.
     const route = trace ? result.visited_pages.filter(id => graph.nodes.has(id)) : [];
     visited = new Set(route);
@@ -848,10 +942,11 @@ $('locate').onsubmit = event => {
   if (!graph) return;
   const input = $('locate-key').value.trim();
   const pageId = input.match(/^P(\d+)$/i);
-  if (!pageId && !/^[+-]?\d{1,19}$/.test(input)) return notify('Enter an integer key or a page ID such as P12.', true);
-  const key = pageId ? null : String(BigInt(input));
+  if (!pageId && !graphIndex && !/^[+-]?\d{1,19}$/.test(input)) return notify('Enter an integer key or a page ID such as P12.', true);
+  const key = pageId ? null : graphIndex ? input.toLowerCase() : String(BigInt(input));
+  const matches = text => graphIndex ? text.toLowerCase().includes(key) : text === key;
   const node = pageId ? graph.nodes.get(Number(pageId[1])) :
-    Array.from(graph.nodes.values()).find(item => item.leaf && item.cells.includes(key));
+    Array.from(graph.nodes.values()).find(item => item.leaf && item.cells.some(matches));
   located = node?.id;
   if (!node) {
     redraw();
@@ -859,12 +954,12 @@ $('locate').onsubmit = event => {
   }
   let x = node.x;
   if (key !== null) {
-    const i = node.cells.indexOf(key);
+    const i = Math.floor(node.cells.findIndex(matches) / node.perColumn);
     x += node.widths.slice(0,i).reduce((a,b) => a+b, 0) + (node.widths[i] - node.width)/2;
   }
   zoom = Math.max(zoom, 1.15);
   tx = $('canvas').clientWidth / 2 - x * zoom;
-  ty = $('canvas').clientHeight / 2 - (node.y + 16) * zoom;
+  ty = $('canvas').clientHeight / 2 - (node.y + node.height / 2) * zoom;
   fitted = false;
   redraw();
 };
@@ -879,6 +974,7 @@ function scale(factor, x = $('canvas').clientWidth/2, y = $('canvas').clientHeig
   redraw();
 }
 $('table-select').onchange = event => { selectTable(event.target.value); loadTree(); };
+$('index-select').onchange = event => { selectTable(current, event.target.value); loadTree(); };
 $('tree-refresh').onclick = loadTree;
 $('zoom-in').onclick = () => scale(1.35);
 $('zoom-out').onclick = () => scale(1/1.35);
@@ -1153,34 +1249,44 @@ async function benchmark() {
   try {
     const data = await api('benchmark',{rows:count});
     const plot = element('div','chart');
-    const limit = Math.max(data.index_us, data.seq_us, Number.EPSILON);
-    function bar(label, time, scanned, color) {
-      const row = element('div','row');
-      row.append(badge(label),element('span','',number(scanned) + ' scanned'),element('span','push'),element('strong','',micros(time)));
-      const svg = vector('svg',{role:'img','aria-label':label + ' ' + micros(time)});
-      svg.append(vector('rect',{width:(time/limit*100)+'%',height:'100%',fill:color}));
-      if (time > 0 && time/limit < .002) svg.append(vector('line',{x1:0,x2:0,y1:0,y2:13,stroke:color,'stroke-width':2}));
-      plot.append(row,svg);
+    function compare(title, indexed, scan, label) {
+      const section = element('section', 'comparison');
+      const lookup = data[indexed + '_us'], baseline = data[scan + '_us'];
+      const summary = element('div', 'row', title);
+      summary.append(element('strong', '', lookup > 0 ? number(baseline/lookup) + '×' : '—'));
+      section.append(summary);
+      const limit = Math.max(lookup, baseline, Number.EPSILON);
+      for (const [key, method, color] of [[indexed, label, 'var(--fill)'], [scan, 'SEQ_SCAN', 'var(--blue)']]) {
+        const time = data[key + '_us'];
+        const row = element('div','row');
+        row.append(badge(method),element('span','',number(data[key + '_scanned']) + ' scanned'),element('span','push'),element('strong','',micros(time)));
+        const svg = vector('svg',{role:'img','aria-label':method + ' ' + micros(time)});
+        svg.append(vector('rect',{width:(time/limit*100)+'%',height:'100%',fill:color}));
+        if (time > 0 && time/limit < .002) svg.append(vector('line',{x1:0,x2:0,y1:0,y2:13,stroke:color,'stroke-width':2}));
+        section.append(row,svg);
+      }
+      plot.append(section);
     }
-    bar('INDEX_SCAN',data.index_us,data.index_scanned,'var(--fill)');
-    bar('SEQ_SCAN',data.seq_us,data.seq_scanned,'var(--blue)');
-    plot.append(element('p','', 'Mean latency per query over ' + plural(data.iterations,'iteration') + '. Shorter bars indicate faster reads.'));
+    compare('Primary key lookup', 'index', 'seq', 'INDEX_SCAN');
+    compare('Secondary index + primary key lookup', 'secondary', 'secondary_seq', 'SECONDARY_INDEX_SCAN');
+    plot.append(element('p','', 'Mean latency over ' + plural(data.iterations,'iteration') + '. Each pair uses its own scale. Ratio = sequential / indexed time.'));
     const details = element('table');
     const head = details.createTHead().insertRow();
     for (const title of ['Access path','Scanned','Mean','P50','P95']) head.append(element('th','',title));
     const body = details.createTBody();
-    for (const [label,prefix] of [['Primary key','index'], ['Unindexed key','seq'], ['LIMIT 10','limit'], ['All rows','full']]) {
+    for (const [label,prefix] of [['Primary key','index'], ['Unindexed key','seq'], ['Secondary index','secondary'], ['Unindexed mirror','secondary_seq'], ['LIMIT 10','limit'], ['All rows','full'], ['Hash join','join'], ['GROUP BY','group']]) {
+      if (data[prefix + '_us'] == null) continue;
       const row = body.insertRow();
       row.insertCell().textContent = label;
-      row.insertCell().textContent = number(data[prefix + '_scanned']);
+      row.insertCell().textContent = data[prefix + '_scanned'] == null ? '—' : number(data[prefix + '_scanned']);
       row.insertCell().textContent = micros(data[prefix + '_us']);
       for (const suffix of ['_p50_us', '_p95_us']) {
         row.insertCell().textContent = data[prefix + suffix] == null ? '—' : micros(data[prefix + suffix]);
       }
     }
-    plot.append(details, element('p','', 'LIMIT 10 and All rows use the same unordered ID projection. Times include result construction.'));
+    plot.append(details, element('p','', 'LIMIT 10 and All rows use the same unordered ID projection. Times include result construction. Hash join and GROUP BY run at 10,000 rows.'));
     host.replaceChildren(metrics([
-      ['Speedup', number(data.speedup) + '×'],['Rows written', number(data.rows)],
+      ['Primary key ratio', number(data.speedup) + '×'],['Rows written', number(data.rows)],
       ['Write time',number(data.write_ms) + ' ms'],['Rows / sec', data.write_ms ? number(Math.round(data.rows*1000/data.write_ms)) : '—']
     ]),plot);
   } catch (err) { empty(host,'error','Benchmark failed',err.message); }
@@ -1188,7 +1294,7 @@ async function benchmark() {
 }
 $('benchmark-run').onclick = benchmark;
 $('bench-shortcut').onclick = benchmark;
-empty($('bench-body'),'gauge','Compare query paths','Select a row count to measure writes, primary key lookups and full scans.');
+empty($('bench-body'),'gauge','Compare query paths','Measure writes, primary and secondary index lookups and full scans. Choose 10,000 rows to include hash join and grouping.');
 drawPlan();
 async function start() {
   try {

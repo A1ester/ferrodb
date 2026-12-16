@@ -85,6 +85,45 @@ impl Layout<'_> {
                 self.field(len as usize, "data", "Catalog fragment")?;
                 Ok(("Catalog", 1, next))
             }
+            b"BSL1" | b"BSI1" | b"BSO1" => {
+                let count = u16::from_le_bytes(self.page[4..6].try_into()?) as usize;
+                if tag == b"BSO1" {
+                    self.field(2, "length", "Key fragment length")?;
+                    self.field(2, "header", "Reserved")?;
+                    let next = self.word("header", "Next key overflow page")?;
+                    self.field(count, "key", "Composite key suffix")?;
+                    return Ok(("Index overflow", 1, next));
+                }
+                let internal = tag == b"BSI1";
+                let prefix = u16::from_le_bytes(self.page[6..8].try_into()?) as usize;
+                self.field(2, "header", "Key count")?;
+                self.field(2, "header", "Inline key limit")?;
+                let next = if internal {
+                    self.field(4, "header", "Leftmost child")?;
+                    0
+                } else {
+                    self.word("header", "Next index leaf")?
+                };
+                for i in 0..count {
+                    let n = self.word("length", "Composite key length")? as usize;
+                    self.field(n.min(prefix), "key", format!("Composite key {i}"))?;
+                    if n > prefix {
+                        self.field(4, "data", "First key overflow page")?;
+                    }
+                    if internal {
+                        self.field(4, "data", "Right child")?;
+                    }
+                }
+                Ok((
+                    if internal {
+                        "Index internal"
+                    } else {
+                        "Index leaf"
+                    },
+                    count,
+                    next,
+                ))
+            }
             b"BPL1" | b"BPI1" | b"BPO1" => {
                 let count = u16::from_le_bytes(self.page[4..6].try_into()?) as usize;
                 if tag == b"BPO1" {

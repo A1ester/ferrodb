@@ -34,4 +34,5 @@ INSERT INTO orders VALUES
     (19, 8, 24.95, 'Pending'), (20, 3, 34.50, 'Paid'),
     (21, 5, 99.00, 'Shipped'), (22, 7, 69.00, 'Shipped'),
     (23, 1, 218.00, 'Pending'), (24, 6, 418.00, 'Paid');
+CREATE INDEX idx_orders_status_amount ON orders (status, amount);
 SELECT * FROM orders ORDER BY id;

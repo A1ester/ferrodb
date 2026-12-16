@@ -95,6 +95,14 @@ async fn status_sample_and_safe_reload() -> Result<()> {
     assert_eq!(schema["tables"].as_array().unwrap().len(), 3);
     assert_eq!(schema["tables"][1]["columns"][0]["primary"], true);
     assert_eq!(schema["tables"][1]["rows"], 24);
+    assert_eq!(
+        schema["tables"][1]["indexes"][0]["name"],
+        "idx_orders_status_amount"
+    );
+    assert_eq!(
+        schema["tables"][1]["indexes"][0]["columns"],
+        json!(["status", "amount"])
+    );
     let wal = ok(&router, "/api/wal", None).await?;
     assert_eq!(
         wal["events"]
@@ -106,7 +114,17 @@ async fn status_sample_and_safe_reload() -> Result<()> {
         1
     );
     sql(&router, "UPDATE orders SET amount = 713.5 WHERE id = 3").await?;
+    //Simulate a database created from the old, unindexed sample.
+    sql(&router, "DROP INDEX idx_orders_status_amount").await?;
     ok(&router, "/api/sample", Some(json!({}))).await?;
+    ok(&router, "/api/sample", Some(json!({}))).await?;
+    assert_eq!(
+        ok(&router, "/api/status", None).await?["tables"][1]["indexes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(
         sql(&router, "SELECT amount FROM orders WHERE id=3").await?["rows"],
         json!([[713.5]])
@@ -137,6 +155,19 @@ async fn sample_conflict_does_not_touch_existing_objects() -> Result<()> {
         sql(&router, "SHOW TABLES").await?["rows"],
         json!([["products", 1]])
     );
+    sql(
+        &router,
+        "DROP TABLE products; BEGIN; CREATE TABLE existing(id INT PRIMARY KEY, tag TEXT);
+        CREATE INDEX idx_orders_status_amount ON existing(tag)",
+    )
+    .await?;
+    assert_eq!(send(&router, "/api/sample", Some(json!({}))).await?.0, 400);
+    assert_eq!(ok(&router, "/api/wal", None).await?["state"], "active");
+    assert_eq!(
+        sql(&router, "SHOW TABLES").await?["rows"],
+        json!([["existing", 0]])
+    );
+    sql(&router, "ROLLBACK").await?;
     Ok(())
 }
 
@@ -258,6 +289,7 @@ async fn transactions_follow_the_session_even_for_raw_sql() -> Result<()> {
         ("/api/status", None),
         ("/api/page/0", None),
         ("/api/btree/pending", None),
+        ("/api/btree/pending?index=idx_pending", None),
         ("/api/tree?table=pending", None),
         ("/api/next-key?table=pending", None),
         (control, Some(json!({"action":"commit"}))),
@@ -421,6 +453,147 @@ async fn page_and_tree_inspection_bypass_even_a_one_frame_pool() -> Result<()> {
 }
 
 #[tokio::test]
+async fn secondary_tree_and_overflow_pages_bypass_a_one_frame_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("studio.db"), 1, 4)?;
+    let router = web::router(Arc::new(Mutex::new(db)), 4);
+    sql(
+        &router,
+        &format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, tag TEXT, n INT NOT NULL);
+         INSERT INTO t VALUES (1,'Paid',8),(2,'Paid',8),(3,NULL,8),(4,'{}',8);
+         CREATE INDEX by_tag ON t (tag,n)",
+            "z".repeat(6000)
+        ),
+    )
+    .await?;
+    let stats = ok(&router, "/api/buffer", None).await?;
+    let schema = ok(&router, "/api/status", None).await?;
+    let table = &schema["tables"][0];
+    assert_eq!(table["columns"][2]["not_null"], true);
+    assert_eq!(table["columns"][1]["not_null"], false);
+    let route = "/api/btree/t?index=by_tag";
+    let tree = ok(&router, route, None).await?;
+    assert_eq!(
+        ok(&router, "/api/tree?table=t&index=BY_TAG", None).await?,
+        tree
+    );
+    assert_eq!(tree["root"], table["indexes"][0]["root"]);
+    assert_eq!(
+        tree["levels"][1][0]["keys"],
+        json!(["(NULL, 8, 3)", "('Paid', 8, 1)"])
+    );
+    assert_eq!(tree["levels"][1][1]["keys"][0], "('Paid', 8, 2)");
+    let primary = ok(&router, "/api/btree/t?index=PRIMARY", None).await?;
+    assert_ne!(tree["root"], primary["root"]);
+    let internal = ok(&router, &format!("/api/page/{}", tree["root"]), None).await?;
+    let leaf = ok(
+        &router,
+        &format!("/api/page/{}", tree["levels"][1][1]["id"]),
+        None,
+    )
+    .await?;
+    assert_eq!(internal["kind"], "Index internal");
+    assert_eq!(leaf["kind"], "Index leaf");
+    let pointer = leaf["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["label"] == "First key overflow page")
+        .unwrap()["start"]
+        .as_u64()
+        .unwrap() as usize;
+    let bytes: Vec<u8> = serde_json::from_value(leaf["bytes"].clone())?;
+    let id = u32::from_le_bytes(bytes[pointer..pointer + 4].try_into()?);
+    let overflow = ok(&router, &format!("/api/page/{id}"), None).await?;
+    assert_eq!(overflow["kind"], "Index overflow");
+    assert_eq!(overflow["used"], 4096);
+    for page in [&internal, &leaf, &overflow] {
+        check_layout(page);
+    }
+    assert_eq!(
+        send(&router, "/api/btree/t?index=missing", None).await?.0,
+        400
+    );
+    assert_eq!(ok(&router, "/api/buffer", None).await?, stats);
+    sql(&router, "BEGIN; DROP INDEX by_tag").await?;
+    assert_eq!(send(&router, route, None).await?.0, 400);
+    sql(&router, "ROLLBACK").await?;
+    assert_eq!(ok(&router, route, None).await?, tree);
+    Ok(())
+}
+
+fn operator<'a>(op: &'a Value, name: &str) -> Option<&'a Value> {
+    if op["name"] == name {
+        return Some(op);
+    }
+    op["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| operator(child, name))
+}
+
+#[tokio::test]
+async fn complex_plans_and_null_results_reach_studio() -> Result<()> {
+    let (_dir, router) = app()?;
+    ok(&router, "/api/sample", Some(json!({}))).await?;
+    let query = "SELECT c.id, c.name, COUNT(o.id) AS orders, SUM(o.amount) AS revenue
+        FROM customers c LEFT JOIN orders o ON c.id = o.customer_id
+        GROUP BY c.id, c.name HAVING COUNT(o.id) >= 1 ORDER BY revenue DESC, c.id";
+    let dry = sql(&router, &format!("EXPLAIN {query}")).await?;
+    let actual = sql(&router, &format!("EXPLAIN ANALYZE {query}")).await?;
+    for (name, rows) in [("HashJoin", 24), ("Aggregate", 8)] {
+        let expected = operator(&dry["operator"], name).unwrap();
+        assert!(expected["actual_rows"].is_null());
+        let op = operator(&actual["operator"], name).unwrap();
+        assert!(op["estimated_rows"].is_number());
+        assert_eq!(op["actual_rows"], rows);
+        assert!(op["pages"].is_number() && op["elapsed_us"].is_number());
+        assert!(op["details"].is_string());
+    }
+    let nested = sql(
+        &router,
+        "EXPLAIN ANALYZE SELECT c.id FROM customers c JOIN products p ON p.id > c.id",
+    )
+    .await?;
+    let op = operator(&nested["operator"], "NestedLoopJoin").unwrap();
+    assert_eq!(op["actual_rows"], 28);
+    let indexed = sql(&router, "EXPLAIN ANALYZE SELECT id, amount FROM orders WHERE status='Paid' AND amount>=100 ORDER BY amount DESC").await?;
+    assert_eq!(indexed["plan"], "SECONDARY_INDEX_SCAN");
+    let scan = operator(&indexed["operator"], "SECONDARY_INDEX_SCAN").unwrap();
+    assert!(scan["details"]
+        .as_str()
+        .unwrap()
+        .contains("idx_orders_status_amount"));
+    assert_eq!(scan["actual_rows"], 5);
+    let tree = ok(
+        &router,
+        "/api/btree/orders?index=idx_orders_status_amount",
+        None,
+    )
+    .await?;
+    let primary = ok(&router, "/api/btree/orders", None).await?;
+    let visited = indexed["visited_pages"].as_array().unwrap();
+    assert!(visited.contains(&tree["root"]) && visited.contains(&primary["root"]));
+    let combined = sql(
+        &router,
+        "EXPLAIN ANALYZE SELECT c.id, SUM(o.amount)
+        FROM orders o INNER JOIN customers c ON c.id=o.customer_id
+        WHERE o.status='Paid' AND o.amount>=100 GROUP BY c.id",
+    )
+    .await?;
+    let aggregate = operator(&combined["operator"], "Aggregate").unwrap();
+    let join = operator(aggregate, "HashJoin").unwrap();
+    assert_eq!(
+        operator(join, "SECONDARY_INDEX_SCAN").unwrap()["actual_rows"],
+        5
+    );
+    let nulls = sql(&router, "SELECT c.id, o.status FROM customers c LEFT JOIN orders o ON c.id=o.customer_id AND o.id<0 WHERE c.id=1").await?;
+    assert_eq!(nulls["rows"], json!([[1, null]]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn analyzed_plan_reports_runtime_and_query_page_ids() -> Result<()> {
     let (_dir, router) = app()?;
     ok(&router, "/api/sample", Some(json!({}))).await?;
@@ -444,7 +617,16 @@ async fn benchmark_is_measured_and_isolated() -> Result<()> {
     let data = ok(&router, "/api/benchmark", Some(json!({"rows":1000}))).await?;
     assert_eq!(data["index_scanned"], 1);
     assert_eq!(data["seq_scanned"], 1000);
-    for key in ["write_ms", "index_us", "seq_us", "speedup"] {
+    assert_eq!(data["secondary_seq_scanned"], 1000);
+    assert_eq!(data["secondary_scanned"], 1);
+    for key in [
+        "write_ms",
+        "index_us",
+        "seq_us",
+        "speedup",
+        "secondary_us",
+        "secondary_seq_us",
+    ] {
         assert!(data[key].as_f64().unwrap() > 0.);
     }
     assert_eq!(

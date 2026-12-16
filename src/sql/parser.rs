@@ -1,4 +1,4 @@
-//! Recursive descent parser. Boolean precedence is parentheses, AND, then OR.
+//! Recursive descent parser. Boolean precedence is parentheses, NOT, AND, then OR.
 use std::iter::Peekable;
 use std::vec::IntoIter;
 
@@ -7,9 +7,14 @@ use anyhow::{bail, ensure, Context, Result};
 use super::catalog::{Column, Kind, Scalar};
 use super::lexer::{lex, Op, Token};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Expr<C> {
     Compare(C, Op, Scalar),
+    Columns(C, Op, C),
+    Literal(Scalar, Op, Scalar),
+    IsNull(C, bool),
+    LiteralNull(Scalar, bool),
+    Not(Box<Self>),
     And(Vec<Self>),
     Or(Vec<Self>),
 }
@@ -29,6 +34,119 @@ pub(super) struct Select {
     pub filter: Option<Expr<String>>,
     pub order: Option<(String, bool)>,
     pub limit: Option<usize>,
+    pub aliases: Vec<Option<String>>,
+    pub relations: Box<Relations>,
+}
+
+#[derive(Debug)]
+pub(super) struct Relations {
+    pub qualifier: String,
+    pub joins: Vec<Join>,
+    pub groups: Vec<String>,
+    pub having: Option<Expr<String>>,
+    pub extra_order: Vec<(String, bool)>,
+}
+
+#[derive(Debug)]
+pub(super) struct Join {
+    pub table: String,
+    pub qualifier: String,
+    pub left: bool,
+    pub on: Expr<String>,
+}
+
+impl Select {
+    pub fn grouped(&self) -> bool {
+        !self.relations.groups.is_empty()
+            || self.relations.having.is_some()
+            || self.columns.iter().any(|name| name.contains('('))
+            || self
+                .order
+                .iter()
+                .chain(&self.relations.extra_order)
+                .any(|(name, _)| name.contains('('))
+    }
+
+    pub fn is_relational(&self) -> bool {
+        !self.relations.joins.is_empty()
+            || !self.relations.extra_order.is_empty()
+            || self.grouped()
+            || self.columns.iter().any(|name| name.ends_with('*'))
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        for (field, _) in self.order.iter_mut().chain(&mut self.relations.extra_order) {
+            if let Some(name) = alias(field, &self.columns, &self.aliases)? {
+                *field = name.to_owned();
+            }
+        }
+        if self.relations.joins.is_empty() {
+            let qualifier = &self.relations.qualifier;
+            if let Some(expr) = &mut self.filter {
+                expr.unqualify(qualifier)?;
+            }
+            if self.columns.len() == 1 && self.columns[0].ends_with('*') {
+                unqualify(&mut self.columns[0], qualifier)?;
+                self.columns.clear();
+                self.aliases.clear();
+            }
+            if !self.is_relational() {
+                let qualifier = &self.relations.qualifier;
+                for field in self
+                    .columns
+                    .iter_mut()
+                    .chain(self.order.iter_mut().map(|(name, _)| name))
+                {
+                    unqualify(field, qualifier)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn alias<'a>(
+    name: &str,
+    columns: &'a [String],
+    aliases: &[Option<String>],
+) -> Result<Option<&'a str>> {
+    let mut hits = aliases.iter().zip(columns).filter_map(|(alias, column)| {
+        alias
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name))
+            .then_some(column.as_str())
+    });
+    let first = hits.next();
+    ensure!(hits.next().is_none(), "ambiguous alias {name}");
+    Ok(first)
+}
+
+fn unqualify(name: &mut String, qualifier: &str) -> Result<()> {
+    if let Some((prefix, column)) = name.split_once('.') {
+        ensure!(
+            qualifier.eq_ignore_ascii_case(prefix),
+            "unknown table qualifier {prefix}"
+        );
+        *name = column.to_owned();
+    }
+    Ok(())
+}
+
+impl Expr<String> {
+    pub fn unqualify(&mut self, qualifier: &str) -> Result<()> {
+        match self {
+            Self::Compare(name, ..) | Self::IsNull(name, _) => unqualify(name, qualifier),
+            Self::Columns(a, _, b) => {
+                unqualify(a, qualifier)?;
+                unqualify(b, qualifier)
+            }
+            Self::And(items) | Self::Or(items) => {
+                items.iter_mut().try_for_each(|e| e.unqualify(qualifier))
+            }
+            Self::Not(e) => e.unqualify(qualifier),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -41,6 +159,8 @@ pub(super) enum Statement {
     Describe(String),
     Create(String, Vec<Column>),
     Drop(String),
+    CreateIndex(String, String, Vec<String>),
+    DropIndex(String),
     Insert(String, Vec<Vec<Scalar>>),
     Select(Select),
     Update(String, Vec<(String, Scalar)>, Option<Expr<String>>),
@@ -53,6 +173,8 @@ impl Statement {
             self,
             Self::Create(..)
                 | Self::Drop(_)
+                | Self::CreateIndex(..)
+                | Self::DropIndex(_)
                 | Self::Insert(..)
                 | Self::Update(..)
                 | Self::Delete(..)
@@ -82,6 +204,11 @@ pub(super) fn parse(input: &str) -> Result<Vec<Statement>> {
     }
     ensure!(!statements.is_empty(), "expected a SQL statement");
     Ok(statements)
+}
+
+enum Operand {
+    Column(String),
+    Literal(Scalar),
 }
 
 struct Parser {
@@ -143,7 +270,8 @@ impl Parser {
             }
             Token::Number(n) => Ok(Scalar::Int(n.parse().context("invalid INT literal")?)),
             Token::Text(s) => Ok(Scalar::Text(s)),
-            _ => bail!("expected a number or a single-quoted string"),
+            Token::Word(w) if w.eq_ignore_ascii_case("NULL") => Ok(Scalar::Null),
+            _ => bail!("expected NULL, a number or a single-quoted string"),
         }
     }
 
@@ -155,14 +283,25 @@ impl Parser {
             "TEXT" => Kind::Text,
             other => bail!("unsupported column type {other}"),
         };
-        let primary = self.keyword("PRIMARY");
-        if primary {
-            self.expect("KEY")?;
+        let (mut primary, mut not_null) = (false, false);
+        loop {
+            if self.keyword("PRIMARY") {
+                ensure!(!primary, "duplicate PRIMARY KEY");
+                self.expect("KEY")?;
+                primary = true;
+            } else if self.keyword("NOT") {
+                ensure!(!not_null, "duplicate NOT NULL");
+                self.expect("NULL")?;
+                not_null = true;
+            } else {
+                break;
+            }
         }
         Ok(Column {
             name,
             kind,
             primary,
+            not_null: primary || not_null,
         })
     }
 
@@ -180,6 +319,16 @@ impl Parser {
                 Ok(Statement::Show)
             }
             "DESCRIBE" => Ok(Statement::Describe(self.ident()?)),
+            "CREATE" if self.keyword("INDEX") => {
+                let index = self.ident()?;
+                self.expect("ON")?;
+                let table = self.ident()?;
+                self.require(Token::Left)?;
+                let columns = self.list(Self::ident)?;
+                self.require(Token::Right)?;
+                Ok(Statement::CreateIndex(index, table, columns))
+            }
+            "DROP" if self.keyword("INDEX") => Ok(Statement::DropIndex(self.ident()?)),
             "CREATE" => {
                 self.expect("TABLE")?;
                 let table = self.ident()?;
@@ -232,26 +381,119 @@ impl Parser {
         }
     }
 
-    fn select(&mut self, mode: SelectMode) -> Result<Statement> {
-        let columns = if self.consume(&Token::Star) {
-            Vec::new()
+    fn field(&mut self, star: bool) -> Result<String> {
+        if star && self.consume(&Token::Star) {
+            return Ok("*".into());
+        }
+        let name = self.ident()?;
+        self.qualify(name, star)
+    }
+
+    fn qualify(&mut self, name: String, star: bool) -> Result<String> {
+        if !self.consume(&Token::Dot) {
+            return Ok(name);
+        }
+        if star && self.consume(&Token::Star) {
+            return Ok(format!("{name}.*"));
+        }
+        Ok(format!("{name}.{}", self.ident()?))
+    }
+
+    fn expression(&mut self, star: bool) -> Result<String> {
+        if star && self.consume(&Token::Star) {
+            return Ok("*".into());
+        }
+        let name = self.ident()?;
+        if !self.consume(&Token::Left) {
+            return self.qualify(name, star);
+        }
+        let function = name.to_ascii_uppercase();
+        ensure!(
+            matches!(function.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"),
+            "unknown function {name}"
+        );
+        let argument = if function == "COUNT" && self.consume(&Token::Star) {
+            "*".into()
         } else {
-            self.list(Self::ident)?
+            self.field(false)?
         };
-        self.expect("FROM")?;
+        self.require(Token::Right)?;
+        Ok(format!("{function}({argument})"))
+    }
+
+    fn source(&mut self) -> Result<(String, String)> {
         let table = self.ident()?;
-        let filter = self.filter()?;
-        let order = if self.keyword("ORDER") {
-            self.expect("BY")?;
-            let column = self.ident()?;
-            let desc = self.keyword("DESC");
-            if !desc {
-                self.keyword("ASC");
-            }
-            Some((column, desc))
+        let explicit = self.keyword("AS");
+        let implicit = matches!(self.tokens.peek(),Some((_,Token::Word(w))) if !matches!(
+            w.to_ascii_uppercase().as_str(), "LEFT"|"INNER"|"JOIN"|"ON"|"RIGHT"|"FULL"|"CROSS"|"NATURAL"|"OUTER"|"WHERE"|"ORDER"|"GROUP"|"LIMIT"|"HAVING"|"OFFSET"|"UNION"
+        ));
+        let alias = if explicit || implicit {
+            self.ident()?
         } else {
-            None
+            table.clone()
         };
+        Ok((table, alias))
+    }
+
+    fn select(&mut self, mode: SelectMode) -> Result<Statement> {
+        let fields = self.list(|p| {
+            let column = p.expression(true)?;
+            let alias = if p.keyword("AS") {
+                ensure!(!column.ends_with('*'), "cannot alias a wildcard");
+                Some(p.ident()?)
+            } else {
+                None
+            };
+            Ok((column, alias))
+        })?;
+        let (columns, aliases) = fields.into_iter().unzip();
+        self.expect("FROM")?;
+        let (table, qualifier) = self.source()?;
+        let mut joins = Vec::new();
+        loop {
+            let left = self.keyword("LEFT");
+            if left {
+                self.keyword("OUTER");
+            }
+            if left || self.keyword("INNER") {
+                self.expect("JOIN")?;
+            } else if !self.keyword("JOIN") {
+                break;
+            }
+            let (table, qualifier) = self.source()?;
+            self.expect("ON")?;
+            let on = self.or(0)?;
+            joins.push(Join {
+                table,
+                qualifier,
+                left,
+                on,
+            });
+        }
+        let filter = self.filter()?;
+        let groups = if self.keyword("GROUP") {
+            self.expect("BY")?;
+            self.list(|p| p.field(false))?
+        } else {
+            Vec::new()
+        };
+        let having = self.keyword("HAVING").then(|| self.or(0)).transpose()?;
+        let mut sorts = if self.keyword("ORDER") {
+            self.expect("BY")?;
+            self.list(|p| {
+                let column = p.expression(false)?;
+                let desc = p.keyword("DESC");
+                if !desc {
+                    p.keyword("ASC");
+                }
+                Ok((column, desc))
+            })?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        let order = sorts.next();
+        let extra_order = sorts.collect();
         let limit = if self.keyword("LIMIT") {
             let Token::Number(n) = self.next()? else {
                 bail!("expected a non-negative LIMIT");
@@ -260,14 +502,24 @@ impl Parser {
         } else {
             None
         };
-        Ok(Statement::Select(Select {
+        let mut select = Select {
             mode,
             table,
             columns,
+            aliases,
             filter,
             order,
             limit,
-        }))
+            relations: Box::new(Relations {
+                qualifier,
+                joins,
+                groups,
+                having,
+                extra_order,
+            }),
+        };
+        select.normalize()?;
+        Ok(Statement::Select(select))
     }
 
     fn filter(&mut self) -> Result<Option<Expr<String>>> {
@@ -298,17 +550,52 @@ impl Parser {
         Ok(Expr::And(terms))
     }
 
+    fn operand(&mut self) -> Result<Operand> {
+        if matches!(self.tokens.peek(),Some((_,Token::Word(w))) if !w.eq_ignore_ascii_case("NULL"))
+        {
+            Ok(Operand::Column(self.expression(false)?))
+        } else {
+            Ok(Operand::Literal(self.literal()?))
+        }
+    }
+
     fn term(&mut self, depth: usize) -> Result<Expr<String>> {
+        if self.keyword("NOT") {
+            ensure!(depth < 32, "WHERE nesting exceeds 32 levels");
+            return Ok(Expr::Not(Box::new(self.term(depth + 1)?)));
+        }
         if self.consume(&Token::Left) {
             ensure!(depth < 32, "WHERE nesting exceeds 32 levels");
             let expr = self.or(depth + 1)?;
             self.require(Token::Right)?;
             return Ok(expr);
         }
-        let name = self.ident()?;
+        let left = self.operand()?;
+        if self.keyword("IS") {
+            let negated = self.keyword("NOT");
+            self.expect("NULL")?;
+            return Ok(match left {
+                Operand::Column(name) => Expr::IsNull(name, negated),
+                Operand::Literal(literal) => Expr::LiteralNull(literal, negated),
+            });
+        }
         let Token::Compare(op) = self.next()? else {
             bail!("expected a comparison operator");
         };
-        Ok(Expr::Compare(name, op, self.literal()?))
+        Ok(match (left, self.operand()?) {
+            (Operand::Column(name), Operand::Literal(v)) => Expr::Compare(name, op, v),
+            (Operand::Column(a), Operand::Column(b)) => Expr::Columns(a, op, b),
+            (Operand::Literal(a), Operand::Literal(b)) => Expr::Literal(a, op, b),
+            (Operand::Literal(v), Operand::Column(name)) => {
+                let reversed = match op {
+                    Op::Lt => Op::Gt,
+                    Op::Le => Op::Ge,
+                    Op::Gt => Op::Lt,
+                    Op::Ge => Op::Le,
+                    other => other,
+                };
+                Expr::Compare(name, reversed, v)
+            }
+        })
     }
 }

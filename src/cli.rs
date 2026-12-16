@@ -164,6 +164,9 @@ fn print_plan(output: &mut impl Write, op: &Operator, depth: usize) -> io::Resul
     if let (Some(rows), Some(pages), Some(us)) = (op.actual_rows, op.pages, op.elapsed_us) {
         write!(output, "  actual={rows}  pages={pages}  {us:.3} us")?;
     }
+    if let Some(note) = &op.details {
+        write!(output, "  {note}")?;
+    }
     writeln!(output)?;
     for child in &op.children {
         print_plan(output, child, depth + 1)?;
