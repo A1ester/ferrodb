@@ -511,6 +511,7 @@ async function status(preferred, refreshTree = true) {
   selectTable(selected?.name);
   if (first && selected && sql.value === 'SHOW TABLES;') setSql(previewSql(selected.name), false);
   if (refreshTree && view === 'tree') loadTree();
+  if (view === 'distribution') distribution();
 }
 $('refresh').onclick = async () => {
   try {
@@ -528,6 +529,7 @@ function tab(id) {
     if (active) button.scrollIntoView({block: 'nearest', inline: 'nearest'});
   }
   if (id === 'tree') loadTree();
+  if (id === 'distribution') distribution();
   if (id === 'page') inspectPage(inspected);
   if (id === 'wal') readWal();
   if (id === 'buffer') {
@@ -586,7 +588,7 @@ async function run(explain = false, sample = false) {
   }
   const last = output.at(-1);
   const plan = last?.kind === 'explain' || last?.kind === 'analyze';
-  const next = plan ? 'plan' : previous === 'tree' && last?.table && !sample ? 'tree' : 'grid';
+  const next = plan ? 'plan' : previous === 'distribution' && last?.plan === 'ANALYZE' ? 'distribution' : previous === 'tree' && last?.table && !sample ? 'tree' : 'grid';
   //Refresh even after failure. An earlier implicit statement could have committed.
   try { await status(target === docs.get(docId) ? last?.table : current, target !== docs.get(docId)); }
   catch (err) { notify('Schema refresh failed. ' + err.message, true); }
@@ -1223,6 +1225,7 @@ $('pg-copy').onclick = async () => {
 };
 for (const control of all('[data-tx]')) control.onclick = () => transact(control.dataset.tx);
 function updateControls() {
+  $('collect-all').disabled = $('collect-table').disabled = running || !tables.length || wal?.state === 'faulted';
   $('probe-go').disabled = running || !tables.length || wal?.state === 'faulted';
   const idle = wal?.state === 'idle';
   const active = wal?.state === 'active' && wal.owned;
@@ -1404,6 +1407,68 @@ $('compact').onclick = () => {
   if (running || $('flush').disabled) return;
   newDoc('VACUUM;');
   run();
+};
+
+function distribution(preferred = current) {
+  const selector = $('dist-table'), field = $('dist-field'), body = $('dist-body');
+  const table = tableByName(preferred) || tables[0];
+  selector.replaceChildren(...tables.map(t => new Option(t.name, t.name)));
+  body.replaceChildren();
+  selector.disabled = !table;
+  const selected = field.value;
+  field.replaceChildren();
+  if (!table) {
+    field.disabled = true;
+    empty(body, 'table', 'No tables', 'Create a table or load the sample database.');
+    return;
+  }
+  selector.value = table.name;
+  const stats = table.statistics;
+  field.disabled = !stats;
+  if (!stats) {
+    empty(body, 'column', 'Column statistics unavailable',
+      'Analyze the table to collect distinct counts, value ranges and histograms. Row changes invalidate this snapshot.');
+    return;
+  }
+  const columns = stats.columns;
+  field.replaceChildren(...columns.map(c => new Option(c.name, c.name)));
+  const col = columns.find(c => c.name === selected) || columns[0];
+  field.value = col.name;
+  const label = v => v == null ? '—' : JSON.stringify(v);
+  const summary = metrics([['Rows', number(stats.rows)], ['Distinct values', number(col.ndv)],
+    ['NULLs', number(col.nulls)], ['Minimum', label(col.min)], ['Maximum', label(col.max)]]);
+  for (const value of summary.querySelectorAll('strong')) value.title = value.textContent;
+  body.append(summary);
+  if (!col.buckets.length) {
+    body.append(element('div', 'no-objects', 'No non-NULL values to bucket.'));
+    return;
+  }
+  const head = element('div', 'row log-label');
+  head.append(element('span', 'caps', 'Equi-depth histogram'), element('span', 'muted', 'Bar length shows row count relative to the largest bucket.'));
+  const grid = element('table');
+  const headers = grid.createTHead().insertRow();
+  for (const title of ['#', 'Lower bound', 'Upper bound', 'Rows', 'Distinct']) headers.append(element('th', '', title));
+  const rows = grid.createTBody();
+  const max = Math.max(...col.buckets.map(b => b.rows), 1);
+  col.buckets.forEach((bucket, i) => {
+    const row = rows.insertRow();
+    for (const val of [i+1, label(bucket.low), label(bucket.high), number(bucket.rows), number(bucket.ndv)]) {
+      const cell = row.insertCell();
+      cell.textContent = val;
+      cell.title = val;
+    }
+    row.cells[3].style.setProperty('--fraction', 100*bucket.rows/max + '%');
+  });
+  body.append(head, grid);
+}
+$('dist-field').onchange = $('dist-table').onchange = () => distribution($('dist-table').value);
+for (const scope of ['table','all']) $('collect-' + scope).onclick = async () => {
+  if (running || !tables.length) return;
+  const name = $('dist-table').value;
+  newDoc(scope === 'table' ? 'ANALYZE ' + name + ';' : 'ANALYZE;');
+  tab('distribution');
+  await run();
+  if (view === 'distribution') distribution(name);
 };
 
 async function benchmark() {

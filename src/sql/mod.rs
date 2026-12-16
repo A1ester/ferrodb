@@ -12,6 +12,7 @@ mod index;
 mod lexer;
 mod mvcc;
 mod spill;
+mod statistics;
 mod vacuum;
 pub use mvcc::{Engine, Session};
 mod parser;
@@ -134,6 +135,7 @@ impl Database {
                 .values()
                 .map(|table| json!({"name":table.name,"rows":table.rows,"order":table.order,"columns":table.columns,
                     "defaults":table.rules.defaults.iter().map(|(name,v)|(name.clone(),v.to_json())).collect::<serde_json::Map<_,_>>(),
+                    "statistics":table.stats.as_ref().map(|s| s.json(table)),
                     "foreign_keys":table.rules.foreign,"checks":table.rules.checks.len(),
                     "indexes": table.indexes.iter().map(|idx|json!({"name":idx.name,"root":idx.root.0,"unique":table.unique(&idx.name),
                         "columns":idx.columns.iter().map(|&i| &table.columns[i].name).collect::<Vec<_>>()})).collect::<Vec<_>>() }))

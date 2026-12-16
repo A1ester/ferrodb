@@ -3,6 +3,7 @@
 mod aggregate;
 mod bind;
 mod join;
+mod reorder;
 
 use super::spill::{sort_rows, Rows};
 use crate::btree::BPlusTree;
@@ -48,9 +49,15 @@ impl Execution {
             metrics.pages = pool.page_visits() - before;
         }
         let mut node = metrics.input(plan, self.mode);
-        if node.details.is_none() {
-            node.details = Some(table.name.clone());
-        }
+        let source = if input.alias.eq_ignore_ascii_case(&table.name) {
+            table.name.clone()
+        } else {
+            format!("{} AS {}", table.name, input.alias)
+        };
+        node.details = Some(match node.details {
+            Some(detail) => format!("{source} • {detail}"),
+            None => source,
+        });
         self.result.estimated_cost += plan.cost;
         self.result.scanned_rows += metrics.scan.scanned;
         Ok((rows, node))
@@ -178,13 +185,15 @@ impl Database {
     pub(super) fn relational(&mut self, select: Select) -> Result<QueryResult> {
         let mode = select.mode;
         let limit = select.limit;
-        let bound = bind::bind(&self.catalog, select)?;
+        let mut bound = bind::bind(&self.catalog, select)?;
+        let logical_base = bound.base.table.name.clone();
+        reorder::optimize(&mut bound);
         let mut exec = Execution {
             mode,
             start: Instant::now(),
             rows: Rows::default(),
             budget: self.work_mem,
-            result: QueryResult::new(bound.base.plan.name(), Some(&bound.base.table.name)),
+            result: QueryResult::new(bound.base.plan.name(), Some(&logical_base)),
         };
         let (rows, mut op) = exec.input(&mut self.pool, &bound.base)?;
         exec.rows = rows;

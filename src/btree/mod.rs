@@ -10,6 +10,8 @@ pub mod key;
 mod page;
 mod secondary;
 mod secondary_page;
+mod slotted;
+pub(crate) use slotted::Slotted;
 
 pub use cursor::Cursor;
 pub(crate) use page::INLINE_LIMIT;
@@ -78,11 +80,31 @@ impl BPlusTree {
     }
 
     pub fn get(&self, pool: &mut BufferPool, key: i64) -> Result<Option<Vec<u8>>> {
-        let (_, _, mut leaf) = self.descend(pool, key)?;
-        match leaf.position(key) {
-            Ok(i) => Ok(Some(leaf.entries.swap_remove(i).value.load(pool)?)),
-            Err(_) => Ok(None),
+        check_order(self.order)?;
+        let mut id = self.root;
+        for _ in 0..MAX_LEVELS {
+            ensure!(id.0 != 0, "invalid B+ tree page ID");
+            let page = pool.read(id)?;
+            if &page[..4] == slotted::MAGIC {
+                return Slotted::open(&page, self.order)?
+                    .lookup(key)?
+                    .map(|payload| payload.load(pool))
+                    .transpose();
+            }
+            match Node::decode(&page, self.order)? {
+                Node::Leaf(mut leaf) => {
+                    return leaf
+                        .position(key)
+                        .ok()
+                        .map(|i| leaf.entries.swap_remove(i).value.load(pool))
+                        .transpose();
+                }
+                Node::Internal(branch) => {
+                    id = branch.children[branch.keys.partition_point(|&sep| sep <= key)]
+                }
+            }
         }
+        bail!("B+ tree exceeds the page address space or contains a cycle")
     }
 
     pub fn insert(&mut self, pool: &mut BufferPool, key: i64, value: Vec<u8>) -> Result<()> {

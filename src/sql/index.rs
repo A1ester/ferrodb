@@ -52,6 +52,8 @@ impl Table {
         old: Option<&Row>,
         new: Option<&Row>,
     ) -> Result<()> {
+        //All row mutations pass here, including certified MVCC merges.
+        self.stats = None;
         if let Some(row) = new {
             self.check_predicates(row)?;
         }

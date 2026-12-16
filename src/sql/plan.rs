@@ -57,6 +57,10 @@ impl Expr<usize> {
     }
 }
 
+fn scale(input: usize, matches: usize, rows: usize) -> usize {
+    ((input as u128 * matches as u128).div_ceil(rows.max(1) as u128)) as usize
+}
+
 fn intersect(left: Vec<Interval>, right: Vec<Interval>) -> Vec<Interval> {
     let (mut i, mut j) = (0, 0);
     let mut output = Vec::new();
@@ -104,11 +108,12 @@ impl Secondary {
     fn candidate(
         index: &Index,
         terms: &[&Expr<usize>],
-        rows: usize,
+        table: &Table,
         depth: f64,
         budget: Option<usize>,
         pk_order: bool,
     ) -> Option<Self> {
+        let rows = table.rows;
         let mut low = vec![];
         let mut high = None;
         let mut prefix = 0;
@@ -124,7 +129,10 @@ impl Secondary {
                 low.extend(key::encode(std::slice::from_ref(v)));
                 high = key::successor(&low);
                 prefix += 1;
-                estimate = estimate.div_ceil(16);
+                estimate = table.stats.as_ref().map_or_else(
+                    || estimate.div_ceil(16),
+                    |stats| scale(estimate, stats.columns[col].point(v), rows),
+                );
                 continue;
             }
             let base = low.clone();
@@ -159,7 +167,14 @@ impl Secondary {
                 let mut null = base;
                 null.extend(key::encode(&[Scalar::Null]));
                 low = low.max(key::successor(&null)?);
-                estimate = estimate.div_ceil(if lower && upper { 8 } else { 3 });
+                estimate = table
+                    .stats
+                    .as_ref()
+                    .and_then(|stats| stats.columns[col].estimate(rows, col, terms))
+                    .map_or_else(
+                        || estimate.div_ceil(if lower && upper { 8 } else { 3 }),
+                        |count| scale(estimate, count, rows),
+                    );
             }
             break;
         }
@@ -237,15 +252,44 @@ impl Plan {
         let matches = match &bounds {
             Some(ranges) => ranges.iter().fold(0usize, |acc, &(lo, hi)| {
                 let width = lo.abs_diff(hi).saturating_add(1).min(rows as u64) as usize;
-                let count = match (lo, hi) {
-                    (i64::MIN, i64::MAX) => rows,
-                    (i64::MIN, _) | (_, i64::MAX) => width.min(rows.div_ceil(3)),
-                    _ => width,
+                let count = if let Some(stats) = &table.stats {
+                    width.min(stats.columns[table.key].interval(lo, hi))
+                } else {
+                    match (lo, hi) {
+                        (i64::MIN, i64::MAX) => rows,
+                        (i64::MIN, _) | (_, i64::MAX) => width.min(rows.div_ceil(3)),
+                        _ => width,
+                    }
                 };
                 acc.saturating_add(count).min(rows)
             }),
             None if filter.is_some() => rows.div_ceil(3),
             None => rows,
+        };
+        let mut terms = vec![];
+        if let Some(expr) = &filter {
+            expr.conjuncts(&mut terms);
+        }
+        let index_rows = matches;
+        let matches = if let Some(stats) = &table.stats {
+            let mut found = bounds.is_some();
+            let mut n = if found { index_rows } else { rows };
+            for (col, dist) in stats.columns.iter().enumerate() {
+                if col == table.key && bounds.is_some() {
+                    continue;
+                }
+                if let Some(count) = dist.estimate(rows, col, &terms) {
+                    n = scale(n, count, rows);
+                    found = true;
+                }
+            }
+            if found {
+                n
+            } else {
+                matches
+            }
+        } else {
+            matches
         };
         let filtered_rows = matches.min(budget.unwrap_or(usize::MAX));
         //Estimate the fraction of uniformly distributed input needed to fill
@@ -266,7 +310,7 @@ impl Plan {
         };
         let index_cost = bounds
             .as_ref()
-            .map(|ranges| depth * prefix(ranges.len()) as f64 + filtered_rows as f64);
+            .map(|ranges| depth * prefix(ranges.len()) as f64 + prefix(index_rows) as f64);
         //Prefer a direct point probe on ties. A broad interval over the entire
         //key domain has no advantage over one forward leaf traversal.
         let intervals = bounds.filter(|ranges| {
@@ -276,18 +320,14 @@ impl Plan {
             })
         });
         let (cost, estimated_rows) = if intervals.is_some() {
-            (index_cost.unwrap(), filtered_rows)
+            (index_cost.unwrap(), prefix(index_rows))
         } else {
             (seq_cost, prefix(rows))
         };
-        let mut terms = vec![];
-        if let Some(expr) = &filter {
-            expr.conjuncts(&mut terms);
-        }
         let candidate = table
             .indexes
             .iter()
-            .filter_map(|index| Secondary::candidate(index, &terms, rows, depth, budget, pk_order))
+            .filter_map(|index| Secondary::candidate(index, &terms, table, depth, budget, pk_order))
             .min_by(|a, b| a.cost.total_cmp(&b.cost));
         let secondary_cost = candidate.as_ref().map(|c| c.cost);
         let secondary = candidate.filter(|c| c.cost < cost);
@@ -321,6 +361,12 @@ impl Plan {
 
     pub fn matches(&self, row: &Row) -> bool {
         self.filter.as_ref().is_none_or(|p| p.matches(row))
+    }
+
+    pub fn point_probes(&self) -> bool {
+        self.intervals
+            .as_ref()
+            .is_some_and(|ranges| !ranges.is_empty() && ranges.iter().all(|(lo, hi)| lo == hi))
     }
 
     pub fn has_filter(&self) -> bool {

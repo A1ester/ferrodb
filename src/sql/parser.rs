@@ -154,6 +154,7 @@ impl Expr<String> {
 pub(super) enum Statement {
     Begin,
     Vacuum,
+    Analyze(Option<String>),
     Ddl(Box<super::ddl::Command>),
     Extended(Box<super::expr::Command>),
     Commit,
@@ -176,7 +177,8 @@ impl Statement {
         matches!(self,Self::Extended(command) if command.writes())
             || matches!(
                 self,
-                Self::Ddl(..)
+                Self::Analyze(_)
+                    | Self::Ddl(..)
                     | Self::Create(..)
                     | Self::Drop(_)
                     | Self::CreateIndex(..)
@@ -344,6 +346,11 @@ impl Parser<'_> {
                 Ok(Statement::CreateIndex(index, table, columns))
             }
             "DROP" if self.keyword("INDEX") => Ok(Statement::DropIndex(self.ident()?)),
+            "ANALYZE" => Ok(Statement::Analyze(if self.tokens.peek().is_none() {
+                None
+            } else {
+                Some(self.ident()?)
+            })),
             "VACUUM" => Ok(Statement::Vacuum),
             "DROP" => {
                 self.expect("TABLE")?;

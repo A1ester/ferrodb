@@ -1,5 +1,5 @@
 //! Decode the current page image for Studio without admitting it to the LRU.
-use crate::btree::INLINE_LIMIT;
+use crate::btree::{Slotted, INLINE_LIMIT, MAX_ORDER};
 use crate::storage::{BufferPool, Page, PageId, PAGE_SIZE};
 use anyhow::{bail, ensure, Result};
 use serde::Serialize;
@@ -124,6 +124,42 @@ impl Layout<'_> {
                     next,
                 ))
             }
+            b"BPL2" => {
+                let leaf = Slotted::open(self.page, MAX_ORDER)?;
+                let mut slots = Vec::with_capacity(leaf.count);
+                leaf.visit(|slot| slots.push(slot))?;
+                self.field(2, "header", "Slot count")?;
+                self.field(2, "header", "Payload start")?;
+                let next = self.word("header", "Next page")?;
+                for (i, slot) in slots.iter().enumerate() {
+                    self.field(8, "key", format!("Slot {i} · Primary key {}", slot.key))?;
+                    if slot.external() {
+                        self.field(
+                            4,
+                            "length",
+                            format!(
+                                "Overflow slot {i} · {} bytes · pointer at {}",
+                                slot.len, slot.start
+                            ),
+                        )?;
+                    } else {
+                        self.field(2, "header", format!("Slot {i} · offset {}", slot.start))?;
+                        self.field(2, "length", format!("Slot {i} · {} bytes", slot.len))?;
+                    }
+                }
+                self.field(leaf.start - self.pos, "free", "Contiguous free space")?;
+                for slot in slots.iter().filter(|slot| !slot.external()) {
+                    self.field(slot.len, "data", format!("Record for key {}", slot.key))?;
+                }
+                for slot in slots.iter().rev().filter(|slot| slot.external()) {
+                    self.field(
+                        4,
+                        "data",
+                        format!("First overflow page for key {}", slot.key),
+                    )?;
+                }
+                Ok(("Leaf", leaf.count, next))
+            }
             b"BPL1" | b"BPI1" | b"BPO1" => {
                 let count = u16::from_le_bytes(self.page[4..6].try_into()?) as usize;
                 if tag == b"BPO1" {
@@ -169,9 +205,14 @@ pub(super) fn inspect(pool: &mut BufferPool, id: PageId) -> Result<PageView> {
         fields: Vec::new(),
     };
     let (kind, entries, link) = layout.decode(id)?;
-    let used = layout.pos;
-    let free = PAGE_SIZE - used;
-    layout.field(free, "free", "Unused bytes")?;
+    layout.field(PAGE_SIZE - layout.pos, "free", "Unused bytes")?;
+    let free: usize = layout
+        .fields
+        .iter()
+        .filter(|f| f.kind == "free")
+        .map(|f| f.end - f.start)
+        .sum();
+    let used = PAGE_SIZE - free;
     Ok(PageView {
         id,
         kind,

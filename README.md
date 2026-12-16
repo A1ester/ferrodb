@@ -2,7 +2,9 @@
 
 FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. An optional PostgreSQL v3 listener shares the executor and snapshots with Studio.
 
-**v0.6.0** adds a loopback PostgreSQL wire listener. Connect a local client, query the active schema and watch its transaction alongside Studio in **Transactions / WAL**.
+**v0.7.0** adds persistent column statistics, cost-based inner join ordering and slotted primary leaves. In Studio, open **Statistics**, choose **Analyze all** and select a column to inspect its histogram. Compare the join order and row estimates in **Execution Plan** before and after collection.
+
+**v0.6.0** introduced a loopback PostgreSQL wire listener. Connect a local client, query the active schema and watch its transaction alongside Studio in **Transactions / WAL**.
 
 **v0.5.0** introduced scalar expressions and subqueries, CTEs, constraints and ALTER TABLE. Large sorts, joins and groups can spill to disk. `VACUUM` repacks live rows and secondary indexes into a shorter file.
 
@@ -32,7 +34,7 @@ HTML, CSS, JavaScript, icons and charts ship inside the binary. The workbench ru
 
 ### Opening an earlier database
 
-Back up closed, checkpointed v0.3 and v0.4 files before opening them with v0.5. The first committed write upgrades catalog metadata. Older rows remain readable alongside new versioned records. A downgrade requires restoring the backup.
+Back up a closed, checkpointed v0.3–v0.6 file before opening it in v0.7. A catalog-changing commit saves FCT7. Legacy BPL1 leaves remain readable alongside slotted BPL2 leaves. Rewriting a leaf converts it in the same WAL transaction. Run `VACUUM;` for a full rewrite and reopen the database to verify it. Keep the backup for downgrades.
 
 #### v0.2 files
 
@@ -222,6 +224,7 @@ Use **Buffer Pool → Vacuum**, `.vacuum` in the shell, or SQL `VACUUM` outside 
 | Groups | `GROUP BY` one or more columns, `HAVING`, `COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`. HAVING and ORDER BY accept aggregate expressions and projection aliases |
 | Predicates | `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `IS NULL`, `IS NOT NULL`, parentheses, `NOT`, `AND`, `OR` |
 | Transactions | `BEGIN [TRANSACTION]`, `COMMIT`, `ROLLBACK`, `CHECKPOINT` |
+| Statistics | `ANALYZE` collects every table, `ANALYZE orders` targets one. After row changes refresh the affected tables |
 | Plans | `EXPLAIN SELECT` estimates work without executing. `EXPLAIN ANALYZE SELECT` executes and measures the operator tree |
 
 Keywords and ASCII identifiers are case-insensitive. Enclose strings in single quotes and escape apostrophes by doubling them. The parser accepts line and block comments.
@@ -257,11 +260,26 @@ The planner compares `SEQ_SCAN`, `INDEX_SCAN` and `SECONDARY_INDEX_SCAN` using t
 - A write transaction appends changed pages once and syncs its commit record. Checkpoints run automatically at 8 MiB of WAL or 1,024 distinct committed dirty pages. Checkpoint and close the database before copying it. During recovery keep `FILE.wal` with its matching `FILE`.
 - A rollback or publication failure fences the database. Stop the process, preserve both files, resolve the I/O error and reopen. Check committed state before retrying an uncertain commit. A damaged header or complete WAL frame stops recovery. [Recovery details](docs/architecture.md) describe the failure boundaries.
 - Studio binds only to loopback and checks browser origins. Local programs can access the service without credentials. Use it on a trusted machine. The HTTP request limit is 2 MiB.
-- Rows can occupy up to 16 MiB. Set `--work-mem` or `Database::set_work_mem` to control intermediate work outside the page cache. The result arrays, individual decoded rows and I/O buffers use additional memory. Studio reports spill file counts and bytes written. Index builds are synchronous. Concurrent DDL conflicts conservatively with intervening writes. Recursive CTEs, cascading referential actions and cost-based join reordering are outside this release.
+- Rows can occupy up to 16 MiB. Set `--work-mem` or `Database::set_work_mem` to control intermediate work outside the page cache. The result arrays, individual decoded rows and I/O buffers use additional memory. Studio reports spill file counts and bytes written. Index builds are synchronous. Concurrent DDL conflicts conservatively with intervening writes. Join enumeration covers connected inner equijoins of up to ten sources in the relational path. Outer joins retain input order. Recursive CTEs and cascading referential actions are outside this release.
+
+## Statistics and query planning
+
+```sql
+ANALYZE;
+EXPLAIN ANALYZE SELECT c.name, o.id AS first_id, p.id AS second_id
+FROM orders o JOIN orders p ON o.customer_id=p.customer_id
+JOIN customers c ON o.customer_id=c.id
+WHERE c.tier='Gold' AND o.id<p.id
+ORDER BY o.id, p.id;
+```
+
+The histogram stores up to 32 equal-depth buckets per column. NDV counts distinct non-NULL values. A table change invalidates obsolete distributions. **Statistics** displays stored ranges, NULL counts and per-bucket frequencies for the selected session. Both statistics and index choices follow the transaction snapshot.
 
 ## Performance
 
-Run `cargo run --release --example mvcc` for concurrent read/write measurements. The [measurement notes](docs/benchmark.md) describe the workload. Reproduce the query and snapshot differential with `python tools/sqlite_diff.py` after building the release binary. Python and SQLite are needed only by this separate test tool.
+Run `cargo run --release --locked --example optimizer` to compare the same ordered queries before and after collecting statistics. The [benchmark notes](docs/benchmark.md) include the data distribution, intermediate counts, elapsed times and a separate hot-leaf comparison against a database created by v0.6.0.
+
+Run `cargo run --release --example mvcc` for concurrent read/write measurements. The [measurement notes](docs/benchmark.md) describe the workload. Reproduce the query and snapshot differential with `python tools/sqlite_diff.py` after building the release binary. The engine itself requires neither Python nor SQLite.
 
 ### Historical v0.3.0 baseline
 
@@ -276,6 +294,8 @@ With 10,000 events and 100 buckets, an inner hash join returned 10,000 rows in 1
 These are medians of three Windows 11 release runs, with one client, 64 frames and order 128. The unindexed and secondary probes read the same label by equal-valued non-key columns. The write timer ends before building the index. The [benchmark notes](docs/benchmark.md) report the separate primary baseline, raw timings, percentiles and cache conditions.
 
 ## Development
+
+The integration suite uses Python 3 with the standard sqlite3 module as a separate reference process. Provide `python` on Windows or `python3` on Linux. The generator uses a fixed seed by default. To replay a longer workload set `FERRO_FUZZ_SEED=20261216` and `FERRO_FUZZ_ROUNDS=96` in the environment and run `cargo test --test fuzz_diff -- --nocapture`. Each failure reports its seed and statement.
 
 ```sh
 rustup component add rustfmt clippy

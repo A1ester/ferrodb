@@ -1,5 +1,28 @@
 # FerroDB benchmark
 
+## v0.7.0 planning and slotted leaves
+
+Windows 11 x86-64, Core 9 270H, Rust 1.99.0 release. Run `cargo run --release --locked --example optimizer`. The [workload](../examples/optimizer.rs) uses one client, 64 frames, order 64 and a 64 MiB intermediate workspace. Each case measures seven calls to `Database::execute` following one warm-up. Medians include result construction. All ordered columns and rows are checked outside the timers. The first pass uses an unanalyzed catalog, the second uses the same data after ANALYZE. Collecting statistics on 4,610 rows took 16.271 ms once, excluded from both sets of query timings.
+
+| Case | Returned | Before (ms) | After (ms) | Decision |
+| --- | ---: | ---: | ---: | --- |
+| Three-way join | 512 | 183.2912 | 5.6008 | Join dims to picked first |
+| Frequent value | 4,080 | 12.5519 | 3.3268 | Secondary lookup to sequential scan |
+| Rare value | 16 | 0.0510 | 0.0488 | Secondary lookup both times |
+
+The 4,096 facts and 512 dimension rows share 16 keys. Joining those first produced 131,072 rows and 2,942,080 temporary bytes. The two-row selection table matches exactly two dimension rows, so joining that pair first reduced the intermediate to two rows and eliminated spill writes. The timing difference includes avoided materialization and file I/O. The skewed index covers a two-value indicator on the facts table. Caches remain warm and the before/after order is fixed. The small difference on the rare value does not establish a speedup.
+
+### Direct point probes
+
+Run `cargo run --release --locked --example slotted -- PATH_TO_V0_6_BINARY`. The [fixture](../examples/slotted.rs) uses the v0.6.0 binary to write a single 64-row leaf at order 128. The current binary opens that file and compacts a separate copy into BPL2. All point and range results match byte for byte. Both probes use the current implementation, four frames and a warmed leaf. Each format gets a warm-up and seven alternating rounds of 20,480 lookups, with key `(37 × i) mod 64`. The timed loops verified zero additional disk reads.
+
+| Layout | Median of round means per get (ns) |
+| --- | ---: |
+| BPL1, decode complete leaf | 8,928.545 |
+| BPL2, binary search slots | 337.837 |
+
+These are direct B+ tree reads of short inline records. They exclude SQL parsing, multi-level descent, cold I/O, overflow and client transport. They do not characterize full-query latency.
+
 ## v0.6.0 local PostgreSQL clients
 
 Run `python -B tools/pg_client.py --rounds 18` after a locked release build. Under WSL supply the Linux executable with `--exe` and optionally a psql binary with `--psql`. The [harness](../tools/pg_client.py) starts one temporary Studio process with an ephemeral PostgreSQL port, tree order 64 and 64 frames. A single persistent local psycopg2 client uses simple queries with client-side parameter adaptation. It loads 10,000 two-column rows, checkpoints and tests one key and an ordered 100-row range. Each case discards 50 warm-ups and measures 500 requests by nearest-rank percentile. Each step advances the key by 37 with wraparound.

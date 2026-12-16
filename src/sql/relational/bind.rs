@@ -75,6 +75,7 @@ impl Scope {
 
 pub(super) struct Input<'a> {
     pub table: &'a Table,
+    pub alias: String,
     pub plan: Plan,
 }
 
@@ -164,8 +165,14 @@ pub(super) fn bind<'a>(catalog: &'a Catalog, mut select: Select) -> Result<Bound
     };
     let mut input = |i: usize, table: &'a Table| -> Result<Input<'a>> {
         let filter = conjunction(std::mem::take(&mut predicates[i]));
+        let alias = if i == 0 {
+            select.relations.qualifier.clone()
+        } else {
+            select.relations.joins[i - 1].qualifier.clone()
+        };
         Ok(Input {
             table,
+            alias,
             plan: Plan::bind(table, filter, None)?,
         })
     };

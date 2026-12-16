@@ -1,6 +1,7 @@
 //! Little-endian page codecs. A row's declared length determines whether
 //! its bytes live on the leaf or in a private chain of overflow pages.
 
+use super::slotted;
 use crate::storage::{BufferPool, Page, PageId, PAGE_SIZE};
 use anyhow::{bail, ensure, Context, Result};
 use std::io::{Read, Write};
@@ -9,7 +10,7 @@ pub const MAX_VALUE_SIZE: usize = 16 * 1024 * 1024;
 pub(super) const HEADER: usize = 12;
 pub(crate) const INLINE_LIMIT: usize = 1000;
 const CHUNK: usize = PAGE_SIZE - HEADER;
-const LEAF: &[u8; 4] = b"BPL1";
+const LEGACY_LEAF: &[u8; 4] = b"BPL1";
 const INTERNAL: &[u8; 4] = b"BPI1";
 const OVERFLOW: &[u8; 4] = b"BPO1";
 
@@ -90,20 +91,6 @@ impl Payload {
         }
     }
 
-    fn encode(&self, out: &mut &mut [u8]) -> Result<()> {
-        match self {
-            Self::Local(bytes) => {
-                out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
-                out.write_all(bytes)?;
-            }
-            Self::External { length, first } => {
-                out.write_all(&u32::try_from(*length)?.to_le_bytes())?;
-                out.write_all(&first.0.to_le_bytes())?;
-            }
-        }
-        Ok(())
-    }
-
     pub fn load(self, pool: &mut BufferPool) -> Result<Vec<u8>> {
         match self {
             Self::Local(bytes) => Ok(bytes),
@@ -155,10 +142,11 @@ pub(super) struct Entry {
 
 impl Entry {
     pub fn size(&self) -> usize {
-        12 + match &self.value {
-            Payload::Local(bytes) => bytes.len(),
-            Payload::External { .. } => 4,
-        }
+        slotted::WIDTH
+            + match &self.value {
+                Payload::Local(bytes) => bytes.len(),
+                Payload::External { .. } => 4,
+            }
     }
 }
 
@@ -178,13 +166,7 @@ impl Leaf {
     }
 
     pub fn save(&self, pool: &mut BufferPool, id: PageId) -> Result<()> {
-        let mut page = header(LEAF, self.entries.len(), self.next)?;
-        let mut out = &mut page[HEADER..];
-        for entry in &self.entries {
-            out.write_all(&entry.key.to_le_bytes())?;
-            entry.value.encode(&mut out)?;
-        }
-        pool.write(id, page)
+        pool.write(id, slotted::pack(self)?)
     }
 }
 
@@ -224,11 +206,14 @@ impl Node {
     }
 
     pub(super) fn decode(page: &Page, order: usize) -> Result<Self> {
+        if &page[..4] == slotted::MAGIC {
+            return Ok(Self::Leaf(slotted::Slotted::open(page, order)?.decode()?));
+        }
         let (count, link) = fields(page)?;
         ensure!(count < order && count <= CHUNK / 12, "invalid key count");
         let mut input = &page[HEADER..];
         match &page[..4] {
-            tag if tag == LEAF => {
+            tag if tag == LEGACY_LEAF => {
                 let mut entries = Vec::with_capacity(count);
                 for _ in 0..count {
                     entries.push(Entry {

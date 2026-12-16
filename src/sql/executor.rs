@@ -16,6 +16,7 @@ impl Database {
         match statement {
             Statement::Extended(query) => self.extended(*query),
             Statement::Ddl(cmd) => self.ddl(*cmd),
+            Statement::Analyze(table) => self.analyze(table),
             Statement::Vacuum => self.vacuum(),
             Statement::Begin => {
                 self.begin()?;
@@ -89,6 +90,7 @@ impl Database {
                         rows: 0,
                         indexes: Vec::new(),
                         rules: Default::default(),
+                        stats: None,
                     },
                 );
                 Ok(result)
@@ -391,6 +393,9 @@ impl Metrics {
             None,
         );
         op.details = plan.secondary.as_ref().map(|s| s.detail());
+        if plan.point_probes() {
+            op.details = Some("Primary key point lookup".into());
+        }
         let elapsed = self.scan.read + self.scan.filter;
         if plan.has_filter() {
             op = self.node(
@@ -456,6 +461,13 @@ pub(super) fn scan<'a>(
                     table.decode(key, &bytes)
                 },
             ))
+        } else if plan.point_probes() {
+            //Probe one slot per distinct key. Retain lazy LIMIT and residual filters.
+            Box::new(ranges.iter().filter_map(move |&(key, _)| {
+                tree.get(pool, key)
+                    .transpose()
+                    .map(|bytes| table.decode(key, &bytes?))
+            }))
         } else {
             Box::new(tree.ranges(pool, ranges.iter().copied()).map(move |item| {
                 let (key, bytes) = item?;

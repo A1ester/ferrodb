@@ -11,9 +11,12 @@ use crate::sql::lexer::Op;
 use crate::sql::parser::Expr;
 
 pub(super) struct Join {
-    predicate: Expr<usize>,
+    pub(super) predicate: Expr<usize>,
     keys: Vec<(usize, usize)>,
-    outer: bool,
+    pub(super) outer: bool,
+    pub(super) cardinality: Option<usize>,
+    pub(super) layout: Vec<(usize, usize)>,
+    pub(super) sequence: Option<String>,
     right_width: usize,
 }
 
@@ -44,6 +47,9 @@ impl Join {
             keys,
             outer,
             right_width,
+            cardinality: None,
+            layout: Vec::new(),
+            sequence: None,
         }
     }
 
@@ -73,7 +79,11 @@ impl Join {
         } else {
             candidates
         };
-        (rows, work as f64)
+        if let Some(expected) = self.cardinality {
+            (expected, work as f64 + expected as f64)
+        } else {
+            (rows, work as f64)
+        }
     }
 
     pub fn details(&self, left: usize, right: usize) -> String {
@@ -82,7 +92,12 @@ impl Join {
             return format!("{kind} • evaluate ON for each pair");
         }
         let build = if left < right { "left" } else { "right" };
-        format!("{kind} • build {build} • {} equality keys", self.keys.len())
+        let mut detail = format!("{kind} • build {build} • {} equality keys", self.keys.len());
+        if let Some(seq) = &self.sequence {
+            detail.push_str(" • join order ");
+            detail.push_str(seq);
+        }
+        detail
     }
 
     fn hash_key(&self, row: &Row, is_left: bool) -> Option<Vec<u8>> {
@@ -183,8 +198,11 @@ impl Join {
                     } else {
                         (row, &block[i])
                     };
-                    let joined: Row = l.iter().chain(r).cloned().collect();
+                    let mut joined: Row = l.iter().chain(r).cloned().collect();
                     if self.predicate.matches(&joined) {
+                        for &(a, b) in &self.layout {
+                            joined.swap(a, b);
+                        }
                         emit(joined)?;
                         hits[i] = true;
                         matched = true;

@@ -260,6 +260,16 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 #toast { position: fixed; bottom: 37px; left: 50%; transform: translateX(-50%); z-index: 20; background: var(--text); color: var(--canvas); box-shadow: var(--shade); padding: 9px 14px; border-radius: 5px; max-width: min(500px,85vw); overflow-wrap: anywhere }
 #toast.error { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn) }
 
+#distribution { display: flex; flex-direction: column }
+#dist-body { min-height: 0; flex: 1 }
+#dist-body .metric { max-width: min(270px, 90%) }
+#dist-body strong { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+#dist-body .log-label { gap: 14px; flex-wrap: wrap }
+#dist-body table { width: 100%; min-width: 550px; font-family: var(--mono) }
+#dist-body :is(td,th):nth-child(n+4) { text-align: right }
+#dist-body td:nth-child(4) { background: linear-gradient(to right, var(--brand-tint) var(--fraction), transparent var(--fraction)) }
+#distribution select { min-width: 60px; max-width: 23vw }
+#distribution .tools { overflow-x: auto }
 .metrics { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding: 13px 0; row-gap: 10px }
 .metric { flex: 1; min-width: 112px; padding: 0 18px; border-right: 1px solid var(--line) }
 .metric:last-child { border-right: none }

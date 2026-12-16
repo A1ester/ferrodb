@@ -7,8 +7,8 @@ Each published tag requires format checks, strict Clippy, a full test run and an
 | v0.3.0 | Composite indexes, joins, grouping and NULL | 84 / 84 | Released |
 | v0.4.0 | Snapshot isolation, page generations and key certification | 101 / 101 | Released |
 | v0.5.0 | SQL expressions, constraints, spill and compaction | 123 / 123 | Released |
-| v0.6.0 | PostgreSQL wire sessions | 143 / 143 | Verified |
-| v0.7.0 | Statistics, page integrity and differential generation | — | Planned |
+| v0.6.0 | PostgreSQL wire sessions | 143 / 143 | Released |
+| v0.7.0 | Statistics, slotted leaves and seeded SQL comparison | 161 / 161 | Released |
 
 ### v0.4.0
 
@@ -21,3 +21,7 @@ FCT5 stores constraints. External merge sorting, partitioned join and grouping s
 ### v0.6.0
 
 Loopback v3 uses the same snapshot registry as Studio. There are 15 real TCP integration cases. Both psycopg2 clients matched 472 queries and 10,422 rows with seed 987654. psql 14.2 listed relations and read column types on Ubuntu.
+
+### v0.7.0
+
+FCT7 persists NDV and equi-depth buckets. Connected inner joins use subset enumeration. A rewritten primary leaf becomes BPL2 with a sorted slot directory. Both platforms passed 96 rounds with seed 20261216, matching 2,310 queries and 36,569 rows per platform against SQLite, including concurrent snapshots. Separate CLI and HTTP comparisons with seed 987654 matched 634 queries and 11,940 rows each. The PostgreSQL driver independently matched the same 472 serial queries.

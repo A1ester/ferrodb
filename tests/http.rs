@@ -544,7 +544,14 @@ async fn page_and_tree_inspection_bypass_even_a_one_frame_pool() -> Result<()> {
     );
     assert_eq!(leaf["next"], tree["levels"][1][1]["id"]);
     let raw: Vec<u8> = serde_json::from_value(leaf["bytes"].clone())?;
-    assert_eq!(&raw[..4], b"BPL1");
+    assert_eq!(&raw[..4], b"BPL2");
+    let start = u16::from_le_bytes(raw[6..8].try_into()?) as usize;
+    let count = u16::from_le_bytes(raw[4..6].try_into()?) as usize;
+    assert_eq!(leaf["free"], start - (12 + count * 12));
+    let fields = leaf["fields"].as_array().unwrap();
+    let gap = fields.iter().find(|f| f["kind"] == "free").unwrap();
+    assert_eq!(gap["start"], 12 + count * 12);
+    assert_eq!(gap["end"], start);
     assert_eq!(i64::from_le_bytes(raw[12..20].try_into()?), 1);
     let kinds: Vec<_> = leaf["fields"]
         .as_array()
@@ -555,7 +562,10 @@ async fn page_and_tree_inspection_bypass_even_a_one_frame_pool() -> Result<()> {
     for name in ["header", "key", "length", "data", "free"] {
         assert!(kinds.contains(&name));
     }
-    let overflow_id = u32::from_le_bytes(raw[24..28].try_into()?);
+    let descriptor = u32::from_le_bytes(raw[20..24].try_into()?);
+    assert_eq!(descriptor >> 24, 128);
+    assert!(descriptor & 0x00ff_ffff >= 6000);
+    let overflow_id = u32::from_le_bytes(raw[4092..4096].try_into()?);
     let overflow = ok(&router, &format!("/api/page/{overflow_id}"), None).await?;
     assert_eq!(overflow["kind"], "Overflow");
     assert_eq!(overflow["used"], 4096);
@@ -859,6 +869,36 @@ async fn studio_only_advertises_the_bound_loopback_endpoint() -> Result<()> {
     assert_eq!(
         ok(&studio, "/api/status", None).await?["tables"][0]["name"],
         "outside"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn studio_exposes_transactional_histograms() -> Result<()> {
+    let (_dir, studio) = app()?;
+    let query = |sql: &str| ok(&studio, "/api/query", Some(json!({"sql":sql})));
+    query("CREATE TABLE inventory(id INT PRIMARY KEY, code TEXT);INSERT INTO inventory VALUES (1,NULL),(2,'r'),(3,'r'),(4,'b');ANALYZE inventory").await?;
+    let data = ok(&studio, "/api/status", None).await?;
+    let dist = &data["tables"][0]["statistics"]["columns"][1];
+    assert_eq!(dist["ndv"], 2);
+    assert_eq!(dist["nulls"], 1);
+    assert_eq!(dist["min"], "b");
+    assert_eq!(dist["max"], "r");
+    assert_eq!(
+        dist["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["rows"].as_u64().unwrap())
+            .sum::<u64>(),
+        3
+    );
+    query("BEGIN;UPDATE inventory SET code='x' WHERE id=2").await?;
+    assert!(ok(&studio, "/api/status", None).await?["tables"][0]["statistics"].is_null());
+    query("ROLLBACK").await?;
+    assert_eq!(
+        ok(&studio, "/api/status", None).await?["tables"],
+        data["tables"]
     );
     Ok(())
 }

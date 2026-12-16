@@ -95,6 +95,7 @@
           <button role="tab" data-tab="buffer" aria-selected="false"><i data-icon="memory"></i>Buffer Pool</button>
           <button role="tab" data-tab="page" aria-selected="false"><i data-icon="page"></i>Page Inspector</button>
           <button role="tab" data-tab="wal" aria-selected="false"><i data-icon="log"></i>Transactions / WAL</button>
+          <button role="tab" data-tab="distribution" aria-selected="false"><i data-icon="column"></i>Statistics</button>
           <button role="tab" data-tab="benchmark" aria-selected="false"><i data-icon="gauge"></i>Benchmark</button>
         </div>
         <div id="grid" class="view">
@@ -204,6 +205,16 @@
             <div class="row log-label"><span class="caps">Recent WAL events</span><span class="push"></span><span class="muted" id="db-uuid"></span></div>
             <div id="wal-log"></div>
           </div>
+        </div>
+        <div id="distribution" class="view" hidden>
+          <div class="tools">
+            <select id="dist-table" aria-label="Table for statistics"></select>
+            <select id="dist-field" aria-label="Column for statistics"></select>
+            <span class="push"></span>
+            <button id="collect-table" title="Run ANALYZE on the selected table">Analyze table</button>
+            <button id="collect-all" title="Run ANALYZE on every table">Analyze all</button>
+          </div>
+          <div id="dist-body" class="scroll"></div>
         </div>
         <div id="benchmark" class="view scroll" hidden>
           <div class="tools">

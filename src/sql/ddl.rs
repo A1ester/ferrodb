@@ -335,6 +335,7 @@ impl Database {
 
     fn rewrite_rows(&mut self, old: &Table, transform: impl Fn(&mut Row)) -> Result<QueryResult> {
         let table = self.catalog.get_mut(&old.name)?;
+        table.stats = None;
         let mut primary = BPlusTree::create(&mut self.pool, old.order)?;
         visit_rows(old, &mut self.pool, |pool, mut row| {
             transform(&mut row);

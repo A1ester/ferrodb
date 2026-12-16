@@ -124,6 +124,8 @@ pub(super) struct Table {
     pub rows: usize,
     pub indexes: Vec<Index>,
     pub rules: Rules,
+    #[serde(with = "super::statistics::shared")]
+    pub stats: Option<std::sync::Arc<super::statistics::TableStats>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -270,7 +272,12 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub(super) struct Catalog(pub BTreeMap<String, Table>, pub u64);
 
 //0xff cannot start a bincode varint map length. Row tags 0..=2 are unchanged.
-const SIGNATURE: &[u8] = b"\xffFCT5";
+const SIGNATURE: &[u8] = b"\xffFCT7";
+
+//Both v0.5 and v0.6 ended the table descriptor with the constraint set.
+//Bincode's tuple encoding concatenates fields without extra delimiters.
+#[derive(Deserialize)]
+struct V5Table(V4Table, Rules);
 
 //Prior catalogs stored secondary trees but no constraint descriptor.
 #[derive(Deserialize)]
@@ -293,6 +300,7 @@ impl From<V4Table> for Table {
             root: t.root,
             rows: t.rows,
             indexes: t.indexes,
+            stats: None,
             rules: Rules::default(),
         }
     }
@@ -346,6 +354,7 @@ impl Catalog {
                             root: t.root,
                             rows: t.rows,
                             indexes: vec![],
+                            stats: None,
                             rules: Rules::default(),
                         },
                     )
@@ -362,6 +371,24 @@ impl Catalog {
         }
         let catalog: Self = match bytes.strip_prefix(SIGNATURE) {
             Some(data) => decode(data).context("invalid catalog encoding")?,
+            None if bytes.starts_with(b"\xffFCT5") => {
+                let (tables, last): (BTreeMap<String, V5Table>, u64) = decode(&bytes[5..])?;
+                Self(
+                    tables
+                        .into_iter()
+                        .map(|(name, V5Table(old, rules))| {
+                            (
+                                name,
+                                Table {
+                                    rules,
+                                    ..Table::from(old)
+                                },
+                            )
+                        })
+                        .collect(),
+                    last,
+                )
+            }
             None if bytes.starts_with(b"\xffFCT3") || bytes.starts_with(b"\xffFCT4") => {
                 let (tables, last): (BTreeMap<String, V4Table>, u64) = if bytes[4] == b'4' {
                     decode(&bytes[5..])?
@@ -390,6 +417,9 @@ impl Catalog {
                     && (4..=128).contains(&table.order),
                 "invalid metadata for {name}"
             );
+            if let Some(stats) = &table.stats {
+                stats.validate(table)?;
+            }
             for index in &table.indexes {
                 let mut seen = HashSet::new();
                 ensure!(

@@ -42,20 +42,32 @@ The [pager](../src/storage/pager.rs) locks the database and validates the header
 | --- | --- | --- | --- |
 | `CAT1` | Next catalog page | Byte count | Catalog fragment |
 | `BPI1` | Separator count | Leftmost child | Repeated i64 separator and u32 right child |
-| `BPL1` | Entry count | Next leaf | Repeated i64 key, u32 encoded length and value |
+| `BPL1` | Entry count | Next leaf | Legacy i64 key, u32 encoded length and value |
+| `BPL2` | Entry count, payload start | Next leaf | Sorted 12-byte slots, gap, inline values and tail pointers |
 | `BPO1` | Byte count | Next overflow page | Up to 4,084 bytes |
 | `BSL1` | Entry count, prefix budget | Next leaf | Secondary tuples |
 | `BSI1` | Separator count, prefix budget | Leftmost child | Secondary separators with right child IDs |
 | `BSO1` | Chunk length, zero | Next suffix page | Up to 4,084 suffix bytes |
 | `FREE` | Next free page | Unused | Unused |
 
-Primary tree pages use a u16 count and two reserved zero bytes at offset 4. Secondary pages use two u16 fields at offsets 4 and 6. All links are u32. Allocation pops the free-list head first, then extends the page count if needed. Freeing a page pushes it onto the list. Deleting data makes space reusable without shrinking the file.
+Primary tree pages use a u16 count at offset 4. The next two bytes are reserved except on BPL2 leaves. Secondary pages use two u16 fields at offsets 4 and 6. All links are u32. Allocation pops the free-list head first, then extends the page count if needed. Freeing a page pushes it onto the list. Deleting data makes space reusable without shrinking the file.
 
 [Catalog pages](../src/storage/catalog.rs) form a chain. Its concatenated payload holds a map from ASCII-folded table names to schemas, primary-key positions, tree orders, root IDs and row counts. Both metadata and typed rows use bincode 1.3 `DefaultOptions` with variable-length integers. The [row decoder](../src/sql/catalog.rs) checks the column count, types, finite floats and agreement between the stored primary key and the index key.
 
 The v0.3 catalog payload begins with `ff 46 43 54 33` (0xff followed by `FCT3`). The first byte cannot begin a legacy bincode map length. A table adds a list of index names, ordered column offsets and root page IDs. Columns carry a `not_null` flag. The [catalog decoder](../src/sql/catalog.rs) loads an unmarked v0.2 map with only the primary key marked non-null and an empty index list. A successful SQL write saves the extended catalog. Reads and rolled-back transactions leave the old payload intact. Existing row tags 0–2 retain their meanings. Tag 3 represents SQL NULL and has no payload.
 
 The [tree codec](../src/btree/page.rs) stores up to 1,000 encoded bytes inline. Larger entries store a u32 pointer to a private overflow chain. The length field always describes the complete encoded row, capped at 16 MiB. Every overflow page except the last must be full.
+
+### Slotted primary leaves
+
+The [BPL2 codec](../src/btree/slotted.rs) packs a 12-byte header, one 12-byte slot per key and the cell region. The u16 at byte 6 gives the absolute start of that region. Free space equals this offset minus `12 + 12 × count`. Each slot has an i64 key and a u32 descriptor.
+
+* Bit 31 clear denotes an inline cell. Bits 0–15 hold the byte offset and bits 16–30 hold the length. Inline cells follow key order.
+* Bit 31 set denotes overflow. Bits 0–23 hold the full encoded length minus one. Bits 24–30 give the ordinal of the u32 chain pointer counting backwards from byte 4096. The pointer for ordinal zero starts at 4092.
+
+The two payload sequences meet with no gap. A rewrite repacks the leaf, coalescing all unused space between the directory and the cell region. A BPL1 leaf fits in BPL2 with exactly the same byte budget. Rewrites participate in normal WAL and snapshot rules. VACUUM converts remaining legacy leaves. Keep a checkpointed backup before upgrade.
+
+A point lookup binary-searches the in-page keys and decodes just the chosen cell. SQL primary point intervals and secondary back-lookups use this path. Scanning, rewriting or inspecting an entire leaf validates increasing keys, offsets, lengths, pointer order and complete coverage of the cell region. A point probe only checks the header and selected slot. This layout provides structural validation. Ordinary pages do not have a full-page checksum.
 
 ## Tree navigation and balancing
 
@@ -170,11 +182,23 @@ The recovery contract assumes a valid main header and a filesystem that honors s
 
 The [parser](../src/sql/parser.rs) uses recursive descent. Precedence is parentheses, `NOT`, `AND`, then `OR`. The [predicate binder](../src/sql/predicate.rs) checks every branch before execution. Any comparison involving NULL yields Unknown. Negation preserves Unknown. False dominates AND and True dominates OR. WHERE, HAVING and ON accept only True. IS NULL and IS NOT NULL always give a definite answer. Sorting places NULL first ascending and last descending. The [planner](../src/sql/plan.rs) resolves columns and coerces literals before deriving inclusive integer intervals. Equality and ordered primary-key comparisons create bounds. `AND` intersects usable bounds. `OR` requires a bound in every branch and merges overlapping or adjacent intervals. An isolated `!=` yields no usable bounds.
 
-The planner compares a sequential traversal with direct probes or range descents. A descent costs `max(1, ceil(log_order(max(1, N))))` logical units. Sequential cost adds the expected input prefix to one descent. Index cost adds estimated candidates to the cost of the expected interval descents. A finite interval is capped by its integer width and table cardinality. A one-sided range or residual-only predicate uses a one-third heuristic. A nonblocking limit reduces expected work. Point probes win ties. These estimates use no histograms.
+The planner compares a sequential traversal with direct probes or range descents. A descent costs `max(1, ceil(log_order(max(1, N))))` logical units. Sequential cost adds the expected input prefix to one descent. Index cost adds estimated candidates to the cost of the expected interval descents. A finite interval is capped by its integer width and table cardinality. Without usable statistics a one-sided range or residual-only predicate uses a one-third heuristic. A nonblocking limit reduces expected work. Point probes win ties.
 
 For each secondary index the planner intersects conjuncts on the leftmost equality prefix (including `IS NULL`) and accepts one range dimension after it. The half-open bound for a prefix `p` ends at its shortest bytewise successor. Strict lower and inclusive upper limits use the same successor rule. A comparison excludes the NULL run. Conditions under OR or NOT stay residual. For instance, `status = 'Paid' AND amount >= 100` seeks to the encoded pair and stops at the successor of the Paid prefix. A predicate on amount alone cannot seek this index.
 
-The secondary estimate divides cardinality by 16 per equality and by 3 or 8 for a one-sided or two-sided range, rounding up at each step. For depth `h`, estimated candidates `r` and index width `k` in columns, the score is `h + r × (1.2 + 0.2h) + 0.01k`. The candidate pays for a seek and primary lookups, with a small width penalty. The optimizer picks the cheapest eligible path. These fixed selectivities can mispredict skewed data. A fully fixed tuple is ordered by the primary suffix. For other secondary ranges, `ORDER BY pk ASC` needs a sort and the scan cannot claim early termination. An ordered primary scan can still win for a short limit.
+Without statistics the secondary estimate divides cardinality by 16 per equality and by 3 or 8 for a one-sided or two-sided range, rounding up at each step. For depth `h`, estimated candidates `r` and index width `k` in columns, the score is `h + r × (1.2 + 0.2h) + 0.01k`. The candidate pays for a seek and primary lookups, with a small width penalty. The optimizer picks the cheapest eligible path. These fixed selectivities can mispredict skewed data. A fully fixed tuple is ordered by the primary suffix. For other secondary ranges, `ORDER BY pk ASC` needs a sort and the scan cannot claim early termination. An ordered primary scan can still win for a short limit.
+
+### Statistics and join enumeration
+
+[ANALYZE](../src/sql/statistics.rs) reads the primary tree once per table in the transaction snapshot. It spools rows subject to the workspace budget, projects one non-NULL column at a time and sorts values, spilling if necessary. Equal-depth buckets differ in size by at most one row. There are up to 32 per column, reduced for short inputs and wide text. The catalog stores row and NULL counts, exact non-NULL distinct counts, extrema, per-bucket distinct counts and endpoint frequencies. A repeated boundary value can occupy several buckets. The rank estimator sums all its endpoint counts. Inside a bucket, remaining distinct values share its remaining frequency. Numeric ranks use linear interpolation, other interior values use a midpoint. Conjunctive bounds intersect in rank space on each column. Combining columns assumes independence.
+
+FCT7 reads the FCT5, FCT4, FCT3 and legacy v2 payloads with absent statistics. Statistics publish in the catalog transaction. Row mutations, including merged writes, invalidate the affected distribution. Adding or dropping a column invalidates it as well. Immutable statistics are shared across snapshot catalogs. Refresh them with `ANALYZE table_name` or `ANALYZE`. The Statistics tab reads these values from the current session and never collects them automatically.
+
+The [join search](../src/sql/relational/reorder.rs) uses dynamic programming for two through ten inputs when statistics are present. The binder resolves column references in the original SQL scope first. For each connected subset, the search considers extending the cheapest left-deep prefix along an equality edge. On columns A and B the estimated pair fraction is the product of their non-NULL fractions divided by the larger nonzero distinct count. If neither side contains a non-NULL value the fraction is zero. Missing per-column counts fall back to primary cardinality or a square-root heuristic. Cost accumulates hash input and output rows. Correlated columns can bias the product of multiple estimates.
+
+Every conjunct runs as soon as all referenced sources are available. The final join restores logical column offsets by a precomputed permutation so wildcard projections, residual filters, groups and ordering retain their original meanings. The operation tree exposes physical aliases in order. Outer joins, disconnected equality graphs, larger joins and the separate extended expression path keep their original order.
+
+### Query execution
 
 The [cursor](../src/btree/cursor.rs) retains a decoded leaf and visits its successor only on demand. It loads overflow values for requested records. The [executor](../src/sql/executor.rs) rechecks predicates, reuses ascending primary-key order and stops after the requested number of matches. Other single-column orders on simple scans use a bounded top-N heap with a limit or a full sort otherwise. The secondary cursor reads one tuple and fetches its primary row per pull. Input position breaks ties. Updates and deletes first collect matching keys to prevent rebalancing from revisiting records. Client results are still collected for transport.
 
