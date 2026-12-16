@@ -173,7 +173,7 @@ impl Table {
     }
 
     pub fn decode(&self, key: i64, bytes: &[u8]) -> Result<Row> {
-        let values: Row = decode(bytes).context("invalid row encoding")?;
+        let values: Row = decode(version(bytes)?.1).context("invalid row encoding")?;
         ensure!(
             values.len() == self.columns.len() && self.row_key(&values)? == key,
             "damaged row for key {key}"
@@ -195,6 +195,27 @@ impl Table {
     }
 }
 
+//Immutable row versions. A newer page generation closes the preceding
+//interval in the commit directory without changing a reader's pinned bytes.
+pub(super) fn version(bytes: &[u8]) -> Result<(u64, &[u8])> {
+    let Some(header) = bytes.strip_prefix(b"\xffR4") else {
+        return Ok((0, bytes));
+    };
+    ensure!(header.len() >= 16, "short row version");
+    let xmin = u64::from_le_bytes(header[..8].try_into()?);
+    let xmax = u64::from_le_bytes(header[8..16].try_into()?);
+    ensure!(xmin > 0 && xmax == 0, "invalid live version");
+    Ok((xmin, &header[16..]))
+}
+
+pub(super) fn record(row: &Row, xmin: u64) -> Result<Vec<u8>> {
+    let mut bytes = b"\xffR4".to_vec();
+    bytes.extend(xmin.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(encode(row)?);
+    Ok(bytes)
+}
+
 pub(super) fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
     Ok(bincode::DefaultOptions::new().serialize(value)?)
 }
@@ -207,10 +228,10 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
-pub(super) struct Catalog(pub BTreeMap<String, Table>);
+pub(super) struct Catalog(pub BTreeMap<String, Table>, pub u64);
 
 //0xff cannot start a bincode varint map length. Row tags 0..=2 are unchanged.
-const SIGNATURE: &[u8] = b"\xffFCT3";
+const SIGNATURE: &[u8] = b"\xffFCT4";
 
 #[derive(Deserialize)]
 struct OldColumn {
@@ -264,6 +285,7 @@ impl Catalog {
                     )
                 })
                 .collect(),
+            0,
         ))
     }
 
@@ -274,6 +296,7 @@ impl Catalog {
         }
         let catalog: Self = match bytes.strip_prefix(SIGNATURE) {
             Some(data) => decode(data).context("invalid catalog encoding")?,
+            None if bytes.starts_with(b"\xffFCT3") => Self(decode(&bytes[5..])?, 0),
             None => Self::from_legacy(&bytes)?,
         };
         let mut names = HashSet::new();

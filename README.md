@@ -2,7 +2,9 @@
 
 FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. The same executor powers all three interfaces.
 
-**v0.3.0** adds persistent composite secondary indexes, SQL NULL semantics, inner and left joins, and grouped aggregates. Run `EXPLAIN ANALYZE` to see which input builds the hash table, how many rows survive HAVING, and which index pages the engine reads. Primary and secondary changes share the same write-ahead log (WAL) transaction.
+**v0.4.0** adds snapshot isolation. Studio sessions A and B can query different committed versions of the same primary and secondary trees. In **Transactions / WAL**, watch active views, the oldest snapshot, retained intervals and write conflicts. A changed row has one winning writer. A losing transaction must restart from BEGIN.
+
+**v0.3.0** introduced persistent composite secondary indexes, SQL NULL semantics, inner and left joins, and grouped aggregates. Run `EXPLAIN ANALYZE` to see which input builds the hash table, how many rows survive HAVING, and which index pages the engine reads. Primary and secondary changes share the same write-ahead log (WAL) transaction.
 
 ![FerroDB Studio tracing a lookup through the orders composite index](docs/studio.png)
 
@@ -24,7 +26,11 @@ With no arguments, FerroDB opens or creates `ferrodb.db` beside the executable, 
 
 HTML, CSS, JavaScript, icons and charts ship inside the binary. The workbench runs offline without a package manager, CDN or separate web server.
 
-### Opening a v0.2 database
+### Opening an earlier database
+
+Back up a closed, checkpointed v0.3 file before opening it with v0.4. The first committed write upgrades catalog metadata. Older rows remain readable alongside new versioned records. A downgrade requires restoring the backup.
+
+#### v0.2 files
 
 Close and checkpoint the old instance, then back up the database. Open it directly with v0.3. The first committed write saves a new catalog, keeping existing records and the v2 page header. Primary keys are non-null. Other columns in existing tables allow NULL. Keep the backup for downgrades because v0.2 cannot read the new catalog.
 
@@ -82,7 +88,7 @@ ROLLBACK;
 CHECKPOINT;
 ```
 
-Editor tabs keep independent output and error state. Tabs in one Studio window share its transaction. The schema explorer opens table previews. Studio also supports resizable panes and columns, multiple editor tabs, query snippets, result filtering, local history and light or dark themes. Query history is stored in your browser for each database path. Use **History → Clear** to remove it.
+Editor tabs keep independent output and error state. The session selector chooses which transaction an editor uses. Tabs targeting the same session share its snapshot. The schema explorer opens table previews. Studio also supports resizable panes and columns, multiple editor tabs, query snippets, result filtering, local history and light or dark themes. Query history is stored in your browser for each database path. Use **History → Clear** to remove it.
 
 ### Command line
 
@@ -127,6 +133,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Use `execute_batch` for a script. The parser checks the full script first. Outside an explicit transaction each successful write commits separately. Within a transaction a SQL error aborts the entire transaction. `COMMIT` syncs the WAL. `db.checkpoint()` copies committed changes to the main file.
 
+### Concurrent sessions
+
+```rust
+use ferrodb::sql::{Database, Engine};
+use std::sync::{Arc, Mutex};
+
+fn main() -> anyhow::Result<()> {
+    let engine = Engine::new(Arc::new(Mutex::new(Database::open("shared.db", 64, 8)?)));
+    let mut a = engine.session()?;
+    let mut b = engine.session()?;
+    a.execute_batch("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")?;
+    b.execute("BEGIN")?;
+    a.execute("DELETE FROM t")?;
+    assert_eq!(b.execute("SELECT * FROM t")?.rows.len(), 1);
+    b.execute("COMMIT")?;
+    assert!(b.execute("SELECT * FROM t")?.rows.is_empty());
+    engine.checkpoint()
+}
+```
+
+Create one Engine per open file. Route shared operations through its sessions. An explicit transaction starts its snapshot at BEGIN. Conflicting writes abort at commit. Disjoint updates merge without re-evaluating predicates. Snapshot isolation permits write skew across separate keys. Dropping a session discards private writes.
+
 ## SQL support
 
 | Operation | Supported forms |
@@ -168,13 +196,17 @@ The planner compares `SEQ_SCAN`, `INDEX_SCAN` and `SECONDARY_INDEX_SCAN` using t
 
 ### Scope and durability
 
-- A database file has one exclusive owner. Studio serializes operations and reserves an explicit transaction for its session. After ten minutes of inactivity, the next database request rolls back the idle transaction. Monitoring alone does not renew the lease.
+- A database file has one exclusive owner. Studio serializes requests within a session. Sessions use private caches over immutable disk generations. Publication is serialized. Studio retires idle sessions on subsequent requests after ten minutes.
 - A write transaction appends changed pages once and syncs its commit record. Checkpoints run automatically at 8 MiB of WAL or 1,024 distinct committed dirty pages. Checkpoint and close the database before copying it. During recovery keep `FILE.wal` with its matching `FILE`.
 - A rollback or publication failure fences the database. Stop the process, preserve both files, resolve the I/O error and reopen. Check committed state before retrying an uncertain commit. A damaged header or complete WAL frame stops recovery. [Recovery details](docs/architecture.md) describe the failure boundaries.
 - Studio binds only to loopback and checks browser origins. Local programs can access the service without credentials. Use it on a trusted machine. The HTTP request limit is 2 MiB.
-- Rows can occupy up to 16 MiB. Joins, groups, multi-column sorts and returned results use memory outside the page cache. Index builds are synchronous. There is no MVCC, concurrent write execution, subquery support or cost-based join reordering in this release.
+- Rows can occupy up to 16 MiB. Joins, groups, multi-column sorts and returned results use memory outside the page cache. Index builds are synchronous. Concurrent DDL conflicts conservatively with intervening writes. There is no subquery support or cost-based join reordering in this release.
 
 ## Performance
+
+Run `cargo run --release --example mvcc` for concurrent read/write measurements. The [measurement notes](docs/benchmark.md) describe the workload. Reproduce the query and snapshot differential with `python tools/sqlite_diff.py` after building the release binary. Python and SQLite are needed only by this separate test tool.
+
+### Historical v0.3.0 baseline
 
 | Rows | Insert + checkpoint (ms) | PK (µs) | Unindexed (µs) | Secondary + lookup (µs) | LIMIT 10 (µs) |
 | ---: | ---: | ---: | ---: | ---: | ---: |

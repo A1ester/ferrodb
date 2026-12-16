@@ -1,8 +1,8 @@
-//! Loopback-only Studio server. SQLite-style single-writer access, one file per process.
+//! Loopback-only Studio server with isolated, expiring MVCC sessions.
 mod page;
 
 use crate::benchmark;
-use crate::sql::{Database, QueryResult};
+use crate::sql::{Database, Engine, QueryResult, Session};
 use crate::storage::{PageId, PAGE_SIZE};
 use anyhow::{ensure, Result};
 use axum::{
@@ -15,7 +15,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -26,16 +27,22 @@ const SAMPLE: &str = include_str!("../../examples/sample.sql");
 
 #[derive(Clone)]
 struct App {
-    db: Arc<Mutex<Database>>,
-    lease: Arc<Mutex<Option<Lease>>>,
+    engine: Engine,
+    path: Arc<std::path::PathBuf>,
+    clients: Arc<Mutex<Clients>>,
     order: usize,
     bench: Arc<Semaphore>,
 }
 
-//The browser supplies a per-tab token. Clients without one share an anonymous session.
-struct Lease {
-    owner: Option<HeaderValue>,
-    last_request: Instant,
+//The registry only protects entry lookup. SQL and inspection hold a single
+//client lock. Distinct clients can read and stage writes simultaneously.
+type Clients = HashMap<Option<HeaderValue>, Arc<Mutex<Client>>>;
+const MAX_CLIENTS: usize = 64;
+
+#[derive(Default)]
+struct Client {
+    session: Option<Session>,
+    touched: Option<Instant>,
 }
 
 const IDLE_LIMIT: Duration = Duration::from_secs(600);
@@ -47,6 +54,8 @@ enum Access {
     Buffer,
     Wal,
     Control,
+    Checkpoint,
+    Flush,
 }
 
 type ApiResult = Result<Json<Value>, ApiError>;
@@ -67,78 +76,172 @@ fn conflict(message: &str) -> ApiError {
 }
 
 impl App {
+    fn client(&self, id: Option<HeaderValue>) -> Result<Arc<Mutex<Client>>, ApiError> {
+        let mut registry = self
+            .clients
+            .lock()
+            .map_err(|_| internal("session registry unavailable"))?;
+        //Only reclaim clients with no queued requests. Drop session handles
+        //after releasing the registry so rollback cannot block other lookups.
+        let mut retired = Vec::new();
+        registry.retain(|_, slot| {
+            if Arc::strong_count(slot) == 1
+                && slot
+                    .try_lock()
+                    .is_ok_and(|client| client.touched.is_some_and(|t| t.elapsed() >= IDLE_LIMIT))
+            {
+                retired.push(slot.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if registry.len() >= MAX_CLIENTS && !registry.contains_key(&id) {
+            let inactive = registry
+                .iter()
+                .filter_map(|(key, slot)| {
+                    if Arc::strong_count(slot) != 1 {
+                        return None;
+                    }
+                    let client = slot.try_lock().ok()?;
+                    if client.session.as_ref().is_some_and(Session::in_transaction) {
+                        return None;
+                    }
+                    Some((key.clone(), client.touched))
+                })
+                .min_by_key(|(_, time)| *time);
+            if let Some((key, _)) = inactive {
+                retired.extend(registry.remove(&key));
+            } else {
+                return Err(ApiError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "all Studio sessions are busy".into(),
+                ));
+            }
+        }
+        let client = registry.entry(id).or_default().clone();
+        drop(registry);
+        drop(retired);
+        Ok(client)
+    }
+
+    fn wal(&self, session: &Session) -> Result<Value, ApiError> {
+        let mut body = self
+            .engine
+            .database()
+            .lock()
+            .map_err(|_| internal("database unavailable"))?
+            .pool
+            .wal_status();
+        if body["state"] != "faulted" {
+            body["state"] = json!(if session.in_transaction() {
+                "active"
+            } else {
+                "idle"
+            });
+        }
+        body["owned"] = json!(session.in_transaction());
+        body["tx_id"] = json!(session.tx_id());
+        body["snapshot"] = json!(session.snapshot());
+        body["mvcc"] = self.engine.status();
+        Ok(body)
+    }
+
     async fn access<T, F>(self, headers: HeaderMap, mode: Access, op: F) -> ApiResult
     where
         T: Serialize + Send + 'static,
         F: FnOnce(&mut Database) -> Result<T> + Send + 'static,
     {
-        let session = headers.get("x-ferro-session").cloned();
+        let id = headers.get("x-ferro-session").cloned();
         let expected_tx = headers.get("x-ferro-tx").cloned();
         tokio::task::spawn_blocking(move || {
-            let mut db = self
-                .db
-                .lock()
-                .map_err(|_| internal("database unavailable"))?;
-            //Always take the database lock first. The owner check and SQL operation
-            //must be indivisible even when BEGIN/COMMIT arrive as raw SQL.
-            let mut lease = self
-                .lease
-                .lock()
-                .map_err(|_| internal("session unavailable"))?;
-            let observer = matches!(mode, Access::Wal | Access::Buffer);
-            if db.pool.is_faulted() && !observer {
-                return Err(ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "database faulted; reopen to recover".into(),
-                ));
-            }
-            if !db.pool.is_faulted()
-                && lease
-                    .as_ref()
-                    .is_some_and(|l| l.last_request.elapsed() >= IDLE_LIMIT)
-            {
-                let was_owner = lease.take().is_some_and(|l| l.owner == session);
-                db.execute("ROLLBACK").map_err(internal)?;
-                if was_owner && !observer {
-                    return Err(conflict("idle transaction rolled back; retry explicitly"));
+            let slot = self.client(id)?;
+            let mut client = slot.lock().map_err(|_| internal("session unavailable"))?;
+            let main = self.engine.database();
+            //An immutable generation remains readable during a concurrent publish.
+            let faulted = || -> Result<bool, ApiError> {
+                match main.try_lock() {
+                    Ok(db) => Ok(db.pool.is_faulted()),
+                    Err(TryLockError::WouldBlock) => Ok(false),
+                    Err(TryLockError::Poisoned(_)) => Err(internal("database unavailable")),
                 }
+            };
+            let observer = matches!(mode, Access::Wal | Access::Buffer);
+            if faulted()? {
+                return match mode {
+                    Access::Wal | Access::Buffer => {
+                        let db = main.lock().map_err(|_| internal("database unavailable"))?;
+                        Ok(Json(if matches!(mode, Access::Wal) {
+                            let mut body = db.pool.wal_status();
+                            body["owned"] = json!(false);
+                            body
+                        } else {
+                            json!(db.pool.stats())
+                        }))
+                    }
+                    _ => Err(ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database faulted; reopen to recover".into(),
+                    )),
+                };
             }
-            if !observer && lease.as_ref().is_some_and(|l| l.owner != session) {
-                return Err(conflict("another session owns the transaction"));
+            if client.session.is_none() {
+                client.session = Some(self.engine.session().map_err(internal)?);
+                client.touched = Some(Instant::now());
             }
-            if matches!(mode, Access::Sql | Access::Control) {
+            let session = client
+                .session
+                .as_mut()
+                .ok_or_else(|| internal("session unavailable"))?;
+            if matches!(mode, Access::Wal) {
+                return self.wal(session).map(Json);
+            }
+            if !observer && !matches!(mode, Access::Inspect) {
                 if let Some(tx) = expected_tx {
-                    let current = db.pool.wal_status()["tx_id"].as_u64();
-                    if current.is_none_or(|id| id.to_string().as_bytes() != tx.as_bytes()) {
+                    if session
+                        .tx_id()
+                        .is_none_or(|current| current.to_string().as_bytes() != tx.as_bytes())
+                    {
                         return Err(conflict("transaction changed; refresh and retry"));
                     }
                 }
             }
-            let outcome = op(&mut db);
-            if !db.in_transaction() {
-                *lease = None;
-            } else if !observer {
-                *lease = Some(Lease {
-                    owner: session.clone(),
-                    last_request: Instant::now(),
-                });
+            let checkpoint = matches!(mode, Access::Checkpoint | Access::Flush);
+            if checkpoint && session.in_transaction() {
+                return Err(conflict("finish this transaction before checkpoint"));
             }
-            let owned = lease.as_ref().is_some_and(|l| l.owner == session);
-            let faulted = db.pool.is_faulted();
-            drop(lease);
-            drop(db);
-            let value = outcome.map_err(|e| {
-                if faulted {
-                    internal(e)
-                } else {
-                    ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+            let outcome = if matches!(mode, Access::Buffer) && !session.in_transaction() {
+                let mut db = main.lock().map_err(|_| internal("database unavailable"))?;
+                op(&mut db)
+            } else {
+                session.with(op)
+            };
+            if !observer {
+                client.touched = Some(Instant::now());
+            }
+            let value = match outcome {
+                Ok(value) => value,
+                Err(e) if faulted()? => return Err(internal(e)),
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    if message.to_ascii_lowercase().contains("write conflict") {
+                        return Err(conflict(&message));
+                    }
+                    return Err(ApiError(StatusCode::BAD_REQUEST, message));
                 }
-            })?;
-            let mut body = serde_json::to_value(value).map_err(internal)?;
-            if matches!(mode, Access::Control | Access::Wal) {
-                body["owned"] = json!(owned);
+            };
+            if matches!(mode, Access::Control | Access::Checkpoint) {
+                return self
+                    .wal(
+                        client
+                            .session
+                            .as_ref()
+                            .ok_or_else(|| internal("session unavailable"))?,
+                    )
+                    .map(Json);
             }
-            Ok(Json(body))
+            drop(client);
+            Ok(Json(serde_json::to_value(value).map_err(internal)?))
         })
         .await
         .map_err(internal)?
@@ -178,6 +281,17 @@ async fn local(req: Request, next: Next) -> Response {
 }
 
 pub fn router(db: Arc<Mutex<Database>>, order: usize) -> Router {
+    router_with_engine(Engine::new(db), order)
+}
+
+pub fn router_with_engine(engine: Engine, order: usize) -> Router {
+    let path = engine
+        .database()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pool
+        .path()
+        .to_owned();
     Router::new()
         .route("/", get(|| async { Html(HTML) }))
         .route(
@@ -199,6 +313,7 @@ pub fn router(db: Arc<Mutex<Database>>, order: usize) -> Router {
         .route("/api/btree/{table}", get(btree))
         .route("/api/page/{id}", get(page_info))
         .route("/api/next-key", get(next_key))
+        .route("/api/probe", get(probe))
         .route("/api/wal", get(wal))
         .route("/api/transaction", post(transaction))
         .route("/api/query", post(query))
@@ -208,8 +323,9 @@ pub fn router(db: Arc<Mutex<Database>>, order: usize) -> Router {
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(middleware::from_fn(local))
         .with_state(App {
-            db,
-            lease: Arc::new(Mutex::new(None)),
+            engine,
+            path: Arc::new(path),
+            clients: Arc::new(Mutex::new(HashMap::new())),
             order,
             bench: Arc::new(Semaphore::new(1)),
         })
@@ -217,9 +333,10 @@ pub fn router(db: Arc<Mutex<Database>>, order: usize) -> Router {
 
 async fn status(State(app): State<App>, headers: HeaderMap) -> ApiResult {
     let order = app.order;
+    let path = app.path.clone();
     app.access(headers, Access::Inspect, move |db| {
         Ok(json!({
-            "path":db.pool.path().to_string_lossy(), "display_path": display_path(db.pool.path()),
+            "path":path.to_string_lossy(), "display_path": display_path(&path),
             "size":u64::from(db.pool.header().pages)*PAGE_SIZE as u64,
             "order":order,"tables":db.schema()
         }))
@@ -283,6 +400,45 @@ async fn next_key(State(app): State<App>, headers: HeaderMap, Query(t): Query<Ta
     .await
 }
 
+#[derive(Deserialize)]
+struct Probe {
+    table: String,
+    key: i64,
+}
+
+//One fixed primary-key lookup per session. Only identifiers from the
+//catalog enter SQL. User-provided text cannot alter a transaction here.
+async fn probe(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(probe): Query<Probe>,
+) -> ApiResult {
+    app.access(headers, Access::Inspect, move |db| {
+        let schema = db.schema();
+        let table = schema
+            .as_array()
+            .and_then(|tables| tables.iter().find(|t| t["name"] == probe.table))
+            .ok_or_else(|| anyhow::anyhow!("table not visible"))?;
+        let name = table["name"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing table name"))?;
+        let key = table["columns"]
+            .as_array()
+            .and_then(|columns| columns.iter().find(|c| c["primary"] == true))
+            .and_then(|c| c["name"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing primary key"))?;
+        ensure!(
+            [name, key]
+                .iter()
+                .all(|id| id.chars().all(|c| c == '_' || c.is_alphanumeric())),
+            "unsupported identifier"
+        );
+        let result = db.execute(&format!("SELECT * FROM {name} WHERE {key}={}", probe.key))?;
+        Ok(json!({"columns":result.columns,"row":result.rows.first()}))
+    })
+    .await
+}
+
 async fn wal(State(app): State<App>, headers: HeaderMap) -> ApiResult {
     app.access(headers, Access::Wal, |db| Ok(db.pool.wal_status()))
         .await
@@ -298,7 +454,12 @@ async fn transaction(
     headers: HeaderMap,
     Json(input): Json<Action>,
 ) -> ApiResult {
-    app.access(headers, Access::Control, move |db| {
+    let mode = if input.action.eq_ignore_ascii_case("checkpoint") {
+        Access::Checkpoint
+    } else {
+        Access::Control
+    };
+    app.access(headers, mode, move |db| {
         match input.action.to_ascii_lowercase().as_str() {
             "begin" => {
                 ensure!(!db.in_transaction(), "transaction already active");
@@ -313,7 +474,7 @@ async fn transaction(
             "checkpoint" => db.checkpoint()?,
             _ => anyhow::bail!("expected begin, commit, rollback or checkpoint"),
         }
-        Ok(db.pool.wal_status())
+        Ok(())
     })
     .await
 }
@@ -337,9 +498,14 @@ async fn query(State(app): State<App>, headers: HeaderMap, Json(input): Json<Scr
 }
 
 async fn checkpoint(State(app): State<App>, headers: HeaderMap, Json(_): Json<Value>) -> ApiResult {
-    app.access(headers, Access::Sql, |db| {
+    let main = app.engine.database();
+    app.access(headers, Access::Flush, move |db| {
         db.checkpoint()?;
-        Ok(db.pool.stats())
+        Ok(main
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database unavailable"))?
+            .pool
+            .stats())
     })
     .await
 }

@@ -1,8 +1,12 @@
 //! Fixed-size pages, LRU replacement and recoverable write-back.
 mod catalog;
 mod pager;
+mod snapshot;
 mod wal;
+use pager::Backing;
 pub use pager::{Header, Pager};
+pub use snapshot::Snapshot;
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -103,6 +107,8 @@ impl Spill {
 
 pub struct BufferPool {
     pager: Pager,
+    generation: Arc<()>,
+    pending: Option<Arc<()>>,
     frames: Vec<Option<Frame>>,
     index: HashMap<PageId, usize>,
     tick: u64,
@@ -123,8 +129,14 @@ impl BufferPool {
             (1..=65536).contains(&capacity),
             "cache size must be 1..=65536"
         );
-        Ok(Self {
-            pager: Pager::open(path)?,
+        Ok(Self::with_pager(Pager::open(path)?, capacity))
+    }
+
+    fn with_pager(pager: Pager, capacity: usize) -> Self {
+        Self {
+            pager,
+            generation: Arc::new(()),
+            pending: None,
             frames: (0..capacity).map(|_| None).collect(),
             index: HashMap::new(),
             tick: 0,
@@ -137,7 +149,7 @@ impl BufferPool {
             trace: None,
             wal_limit: WAL_LIMIT,
             dirty_limit: DIRTY_LIMIT,
-        })
+        }
     }
 
     pub fn header(&self) -> Header {
@@ -170,7 +182,23 @@ impl BufferPool {
         }
     }
 
+    fn attached(&self) -> Result<()> {
+        if let Backing::Branch(snap) = &self.pager.backing {
+            ensure!(snap.pinned(), "session has no active snapshot");
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.pager.backing, Backing::Branch(_)) || self.in_transaction(),
+            "private writes require an active transaction"
+        );
+        Ok(())
+    }
+
     fn validate(&self, id: PageId) -> Result<()> {
+        self.attached()?;
         ensure!(
             id.0 != 0 && id.0 < self.pager.header.pages,
             "invalid page id {}",
@@ -228,7 +256,7 @@ impl BufferPool {
         self.frames[i] = Some(Frame {
             id,
             data: Box::new(data),
-            dirty: spilled || self.pager.wal.page_lsn(id).is_some(),
+            dirty: spilled || self.page_lsn(id).is_some(),
             used: self.tick,
         });
         self.index.insert(id, i);
@@ -241,15 +269,18 @@ impl BufferPool {
     }
 
     pub fn write(&mut self, id: PageId, page: Page) -> Result<()> {
+        self.writable()?;
         let i = self.slot(id, true)?;
         let frame = self.frames[i].as_mut().unwrap();
         *frame.data = page;
         frame.dirty = true;
+        self.pending = None;
         self.changed.insert(id);
         Ok(())
     }
 
     pub fn allocate(&mut self) -> Result<PageId> {
+        self.writable()?;
         self.healthy()?;
         let h = self.pager.header;
         let id = if h.free.0 != 0 {
@@ -318,18 +349,26 @@ impl BufferPool {
         if id.0 == 0 {
             Some(self.header().checkpoint_lsn)
         } else {
-            self.pager.wal.page_lsn(id)
+            match &self.pager.backing {
+                Backing::Writer(_, wal) => wal.page_lsn(id),
+                Backing::Branch(snap) => snap.page_lsn(id),
+            }
         }
     }
     pub fn is_dirty(&self, id: PageId) -> bool {
         if id.0 == 0 {
-            return !self.changed.is_empty() || self.pager.wal.dirty_pages() != 0;
+            return !self.changed.is_empty()
+                || match &self.pager.backing {
+                    Backing::Writer(_, wal) => wal.dirty_pages() != 0,
+                    Backing::Branch(snap) => snap.dirty_pages() != 0,
+                };
         }
-        self.changed.contains(&id) || self.pager.wal.page_lsn(id).is_some()
+        self.changed.contains(&id) || self.page_lsn(id).is_some()
     }
 
     ///Read the current logical image without touching the LRU clock or counters.
     pub fn peek(&mut self, id: PageId) -> Result<Page> {
+        self.attached()?;
         self.healthy()?;
         if id.0 == 0 {
             return Ok(self.header().encode());
@@ -344,13 +383,21 @@ impl BufferPool {
         self.pager.read(id)
     }
     pub fn wal_status(&self) -> serde_json::Value {
-        let wal = &self.pager.wal;
         let state = if self.is_faulted() {
             "faulted"
         } else if self.in_transaction() {
             "active"
         } else {
             "idle"
+        };
+        let wal = match &self.pager.backing {
+            Backing::Writer(_, wal) => wal,
+            Backing::Branch(snap) => {
+                let mut info = snap.wal_status();
+                info["state"] = state.into();
+                info["tx_id"] = self.undo.as_ref().map(|u| u.tx_id).into();
+                return info;
+            }
         };
         let db_uuid = self.header().db_uuid.map(|b| format!("{b:02x}")).concat();
         serde_json::json!({"state":state,"tx_id":self.undo.as_ref().map(|u|u.tx_id),
@@ -365,14 +412,20 @@ impl BufferPool {
         Ok(())
     }
     pub fn begin(&mut self) -> Result<()> {
+        self.attached()?;
         self.healthy()?;
         ensure!(
             !self.in_transaction(),
             "nested transactions are unsupported"
         );
         self.persist()?;
-        let start = self.pager.wal.begin();
-        let tx_id = self.fence(start)?;
+        let tx_id = match &mut self.pager.backing {
+            Backing::Writer(_, wal) => {
+                let start = wal.begin();
+                self.fence(start)?
+            }
+            Backing::Branch(_) => 0,
+        };
         self.undo = Some(Undo {
             header: self.header(),
             tx_id,
@@ -380,7 +433,7 @@ impl BufferPool {
         Ok(())
     }
     fn publish(&mut self, tx_id: u64) -> Result<()> {
-        self.pager.wal.check_length()?;
+        self.pager.writer()?.check_length()?;
         let mut ids: Vec<_> = self.changed.iter().copied().collect();
         ids.sort_unstable();
         for id in ids {
@@ -388,10 +441,14 @@ impl BufferPool {
                 self.counters.disk_reads += 1;
             }
             let page = self.peek(id)?;
-            self.pager.wal.page(tx_id, id, &page)?;
+            self.pager.writer()?.page(tx_id, id, &page)?;
             self.counters.disk_writes += 1;
         }
-        self.pager.wal.commit(tx_id, self.pager.header)?;
+        let header = self.header();
+        self.pager.writer()?.commit(tx_id, header)?;
+        if !self.changed.is_empty() {
+            self.generation = self.pending.take().unwrap_or_default();
+        }
         self.undo = None;
         self.changed.clear();
         self.spill = Spill::default();
@@ -400,6 +457,7 @@ impl BufferPool {
     pub fn commit(&mut self) -> Result<()> {
         self.healthy()?;
         let tx = self.undo.as_ref().context("no active transaction")?.tx_id;
+        self.pager.writer()?;
         let result = self.publish(tx);
         self.fence(result)?;
         self.auto_checkpoint();
@@ -415,8 +473,11 @@ impl BufferPool {
             }
         }
         self.spill = Spill::default();
-        let result = self.pager.wal.rollback(u.tx_id);
-        self.fence(result)?;
+        if let Backing::Writer(_, wal) = &mut self.pager.backing {
+            let result = wal.rollback(u.tx_id);
+            self.fence(result)?;
+        }
+        self.pending = None;
         self.changed.clear();
         self.undo = None;
         self.auto_checkpoint();
@@ -430,15 +491,16 @@ impl BufferPool {
         if self.changed.is_empty() {
             return Ok(());
         }
-        let result = self.pager.wal.begin().and_then(|tx| self.publish(tx));
+        let result = self.pager.writer()?.begin().and_then(|tx| self.publish(tx));
         self.fence(result)?;
         self.auto_checkpoint();
         Ok(())
     }
     fn auto_checkpoint(&mut self) {
-        if self.pager.wal.bytes() >= self.wal_limit
-            || self.pager.wal.dirty_pages() >= self.dirty_limit
-        {
+        let Backing::Writer(_, wal) = &self.pager.backing else {
+            return;
+        };
+        if wal.bytes() >= self.wal_limit || wal.dirty_pages() >= self.dirty_limit {
             //A durable COMMIT remains successful even if later maintenance fails.
             let _ = self.apply();
         }
@@ -454,6 +516,9 @@ impl BufferPool {
     }
     pub fn checkpoint(&mut self) -> Result<()> {
         self.persist()?;
+        if matches!(self.pager.backing, Backing::Branch(_)) {
+            return Ok(());
+        }
         self.apply()
     }
     pub fn flush(&mut self) -> Result<()> {
@@ -463,7 +528,7 @@ impl BufferPool {
 
 impl Drop for BufferPool {
     fn drop(&mut self) {
-        if self.is_faulted() {
+        if self.is_faulted() || matches!(self.pager.backing, Backing::Branch(_)) {
             return;
         }
         if self.in_transaction() && self.rollback().is_err() {

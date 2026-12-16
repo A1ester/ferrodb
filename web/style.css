@@ -165,7 +165,11 @@ body.collapsed aside, body.collapsed #v-split { display: none }
 .doc.open > button:first-child { color: var(--text) }
 .doc > button:first-child i { color: var(--brand) }
 .doc > button.icon-button { min-height: 20px; width: 20px }
-#tx-indicator { margin-left: auto; min-width: 0; flex: none }
+#sessions { display: flex; flex: none; margin-left: auto; gap: 1px; padding: 2px; border: 1px solid var(--line); border-radius: 5px; background: var(--canvas) }
+#sessions button { gap: 3px; min-height: 21px; padding: 1px 6px; font-size: 11.5px; border-radius: 3px }
+#sessions button[aria-pressed=true] { color: var(--brand); background: var(--brand-tint); font-weight: 600 }
+#sessions button.open::after { content: ""; width: 5px; height: 5px; background: var(--gold); border-radius: 50% }
+#tx-indicator { min-width: 0; flex: none }
 #tx-indicator.active, .badge.pending { color: var(--gold); background: var(--dirty-bg) }
 #tx-indicator.faulted, .badge.faulted { color: var(--warn); background: var(--warn-bg) }
 #history-toggle { padding-right: 3px; flex-shrink: 0 }
@@ -345,6 +349,25 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
 .dump .marked { color: var(--canvas); background: var(--text) }
 
 /*Transactions and log records*/
+#snapshot-panel { border-bottom: 1px solid var(--line) }
+#active-snapshots { font: 11px var(--mono); white-space: normal; overflow-wrap: anywhere; margin-left: auto }
+#probe-tools { padding: 0 16px; flex-wrap: wrap; justify-content: space-between }
+#read-views { display: flex; gap: 18px; color: var(--secondary); font: 12px var(--mono); flex-wrap: wrap }
+#read-views strong { color: var(--brand) }
+#probe-form { font-size: 12px; flex-wrap: wrap; gap: 5px }
+#probe-form :is(button,input) { font-size: 12px; border: 1px solid var(--line); padding: 3px 7px; border-radius: 4px; height: 26px }
+#probe-key { width: 77px; font-family: var(--mono) }
+#probe-table { max-width: 130px }
+#probe-go { color: var(--brand) }
+#probe-result { margin: 8px 16px; overflow-x: auto; scrollbar-width: thin }
+#probe-result table { border: 1px solid var(--line); width: 100% }
+#probe-result :is(td,th) { height: 25px; padding: 3px 10px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; text-align: left }
+#probe-result td { font: 12px var(--mono) }
+#probe-result td.changed { color: var(--gold); background: var(--dirty-bg) }
+#probe-help { margin: 8px 16px 10px; font-size: 12px; color: var(--muted) }
+#probe-help summary { cursor: pointer; color: var(--secondary) }
+#probe-help code { color: var(--text); font-family: var(--mono) }
+
 #wal .metric strong { font-size: 15px }
 #wal .metric { overflow-x: auto; scrollbar-width: thin }
 .log-label { padding: 10px 16px; white-space: nowrap; flex-wrap: wrap }
@@ -397,6 +420,7 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   #position { display: none }
 }
 @media (max-width:950px) {
+  #sessions span { display: none }
   #tree .tools { flex-wrap: wrap; padding-block: 5px; justify-content: start }
   #tree .tools .search { margin-left: 0 }
   #index-select { max-width: 60% }
@@ -425,6 +449,10 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   .logo { width: 23px; height: 23px }
 }
 @media (max-width:530px) {
+  #history-toggle {font-size:0; gap:0; padding-inline: 3px}
+  #probe-key { width: 57px }
+  #probe-table { max-width: 90px }
+  #read-views { gap: 6px }
   #tx-indicator span { display: none }
   #page-body .metric { flex-basis: 33.33%; padding-inline: 9px }
   #wal .metric { flex-basis: 50% }

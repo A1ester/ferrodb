@@ -163,9 +163,11 @@ function sessionId() {
   } catch { /* Storage can be disabled. */ }
   return id;
 }
-const session = sessionId();
-async function api(endpoint, body) {
-  const options = {headers: {'X-Ferro-Session': session}};
+const sessionPrefix = sessionId();
+const states = {A:{}, B:{}};
+let sessionName = 'A', sessionVersion = 0;
+async function api(endpoint, body, name = sessionName) {
+  const options = {headers: {'X-Ferro-Session': sessionPrefix + '.' + name}};
   if (body !== undefined) {
     options.method = 'POST';
     options.headers['Content-Type'] = 'application/json';
@@ -252,7 +254,7 @@ document.addEventListener('keydown', event => {
 });
 
 let serial = 1, docId = 1;
-const docs = new Map([[docId, {text: sql.value}]]);
+let docs = new Map([[docId, {text: sql.value}]]);
 function setSql(text, focus = true) {
   sql.value = text;
   sql.scrollTop = sql.scrollLeft = 0;
@@ -274,14 +276,17 @@ function drawDocs() {
   }
   $('documents').querySelector('.open')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
-function switchDoc(id) {
-  if (id === docId) return;
+function saveDoc() {
   if (docs.has(docId)) {
     Object.assign(docs.get(docId), {
       text: sql.value, results, failure, index: results.indexOf(result), view,
       filter: $('find').value, page, table: current, selectedIndex
     });
   }
+}
+function switchDoc(id) {
+  if (id === docId) return;
+  saveDoc();
   docId = id;
   const doc = docs.get(id);
   setSql(doc.text);
@@ -463,7 +468,9 @@ function drawTables() {
 }
 $('filter').oninput = drawTables;
 async function status(preferred, refreshTree = true) {
+  const token = sessionVersion;
   const info = await api('status');
+  if (token !== sessionVersion) return;
   const filename = info.path.split(/[\\/]/).at(-1);
   connection(true);
   $('path').textContent = info.display_path || info.path;
@@ -479,6 +486,12 @@ async function status(preferred, refreshTree = true) {
     if (!Array.isArray(recent)) recent = [];
   }
   tables = info.tables;
+  const probe = $('probe-table');
+  const before = probe.value;
+  probe.replaceChildren(...tables.map(t => new Option(t.name, t.name)));
+  probe.value = tableByName(before)?.name || tableByName('orders')?.name || tables[0]?.name || '';
+  $('probe-result').replaceChildren();
+  $('probe-go').disabled = !tables.length;
   const selected = tableByName(preferred || current) || tables[0];
   $('table-select').replaceChildren(...tables.map(t => new Option(t.name, t.name)));
   if (selected && (first || preferred)) expanded.add(selected.name);
@@ -516,6 +529,7 @@ $('monitor').onclick = () => {
 };
 function busy(value) {
   running = value;
+  for (const slot of all('[data-session]')) slot.disabled = value;
   for (const id of ['run','explain','analyze','sample','refresh']) $(id).disabled = value;
   updateControls();
 }
@@ -1088,12 +1102,104 @@ function hexDump({bytes, fields}) {
   return dump;
 }
 
+//A session owns its SQL tabs, output and read view. The server never
+//receives the other session's transaction guard on an editor write.
+for (const slot of all('[data-session]')) {
+  slot.onclick = () => switchSession(slot.dataset.session);
+}
+async function switchSession(name) {
+  if (running || name === sessionName) return;
+  busy(true);
+  saveDoc();
+  const compare = view === 'wal';
+  Object.assign(states[sessionName], {docs, docId, serial, inspected, wal});
+  sessionName = name;
+  sessionVersion++;
+  treeVersion++;
+  pageVersion++;
+  poolVersion++;
+  walVersion++;
+  graph = graphTable = graphIndex = selectedFrame = lastPool = undefined;
+  current = selectedIndex = '';
+  inspected = states[name].inspected ?? 0;
+  tables = [];
+  wal = states[name].wal;
+  $('probe-result').replaceChildren();
+  $('filter').value = '';
+  $('tx-indicator').lastElementChild.textContent = 'Connecting';
+  for (const slot of all('[data-session]')) {
+    slot.setAttribute('aria-pressed', String(slot.dataset.session === name));
+  }
+  docId = states[name].docId ?? 1;
+  serial = states[name].serial ?? 1;
+  docs = states[name].docs || new Map([[1, {text:'SHOW TABLES;'}]]);
+  const doc = docs.get(docId);
+  setSql(doc.text, false);
+  drawDocs();
+  try {
+    await status(doc.table, false);
+  } catch (err) {
+    drawTables();
+    notify(err.message, true);
+  }
+  restoreOutput(compare ? {...doc, view:'wal'} : doc);
+  await readWal();
+  busy(false);
+  poll();
+}
+
+$('probe-table').onchange = $('probe-key').oninput = () => $('probe-result').replaceChildren();
+$('probe-form').onsubmit = async event => {
+  event.preventDefault();
+  if (running) return;
+  const table = $('probe-table').value, key = $('probe-key').value;
+  const host = $('probe-result');
+  const endpoint = 'probe?' + new URLSearchParams({table,key});
+  busy(true);
+  try {
+    const rows = await Promise.all(['A','B'].map(async name => {
+      try { return await api(endpoint, undefined, name); }
+      catch (err) { return {error:err.message}; }
+    }));
+    if (table !== $('probe-table').value || key !== $('probe-key').value) return;
+    const columns = [...new Set(rows.flatMap(r => r.columns || []))];
+    const grid = element('table');
+    const head = grid.createTHead().insertRow();
+    for (const title of ['Session',...columns]) head.append(element('th','',title));
+    const body = grid.createTBody();
+    for (const [i, data] of rows.entries()) {
+      const line = body.insertRow();
+      line.insertCell().textContent = i ? 'B' : 'A';
+      if (!data.row) {
+        const cell = line.insertCell();
+        cell.colSpan = columns.length || 1;
+        cell.className = data.error ? 'error' : 'muted';
+        cell.textContent = data.error || 'No visible row';
+        continue;
+      }
+      for (const column of columns) {
+        const cell = line.insertCell();
+        const value = data.row[data.columns.indexOf(column)];
+        const peer = rows[1-i];
+        cell.textContent = value === undefined ? '—' : value === null ? 'NULL' : String(value);
+        cell.title = cell.textContent;
+        if (!peer.row || value !== peer.row[peer.columns.indexOf(column)]) cell.className = 'changed';
+      }
+    }
+    host.replaceChildren(grid);
+  } finally {
+    busy(false);
+    poll();
+  }
+};
+
 //The WAL panel and the editor share a single explicit transaction per session.
 let wal, walVersion = 0;
 $('tx-indicator').onclick = () => tab('wal');
 $('wal-refresh').onclick = readWal;
 for (const control of all('[data-tx]')) control.onclick = () => transact(control.dataset.tx);
 function updateControls() {
+  $('probe-go').disabled = running || !tables.length || wal?.state === 'faulted';
   const idle = wal?.state === 'idle';
   const active = wal?.state === 'active' && wal.owned;
   for (const button of all('[data-tx]')) {
@@ -1105,8 +1211,10 @@ function updateControls() {
 async function readWal() {
   const version = ++walVersion;
   try {
-    const data = await api('wal');
+    const peer = sessionName === 'A' ? 'B' : 'A';
+    const [data, other] = await Promise.all([api('wal'), api('wal', undefined, peer)]);
     if (version !== walVersion) return;
+    states[peer].wal = other;
     const ended = wal?.state === 'active' && data.tx_id !== wal.tx_id;
     if (ended && wal.owned && !running) notify('The transaction ended outside the editor. Check its WAL events before writing.', true);
     renderWal(data);
@@ -1118,6 +1226,8 @@ async function readWal() {
     $('tx-state').textContent = 'Unavailable';
     $('tx-id').textContent = '';
     $('wal-summary').replaceChildren();
+    $('snapshot-panel').hidden = true;
+    wal = undefined;
     $('wal-log').replaceChildren(element('div', 'no-objects error', err.message));
     $('tx-indicator').lastElementChild.textContent = 'WAL unavailable';
     for (const control of all('[data-tx]')) control.disabled = true;
@@ -1145,14 +1255,20 @@ async function transact(action) {
 }
 function renderWal(data) {
   wal = data;
+  states[sessionName].wal = data;
+  for (const slot of all('[data-session]')) {
+    const name = slot.dataset.session;
+    const tx = states[name].wal?.tx_id;
+    slot.title = 'Session ' + name + (tx == null ? ' · Auto-commit' : ' · TX ' + tx);
+    slot.classList.toggle('open', tx != null);
+  }
   updateControls();
   const active = wal.state === 'active';
-  const external = active && !wal.owned;
   const state = $('tx-state');
   state.textContent = wal.state.toUpperCase();
   state.className = 'badge ' + (active ? 'pending' : wal.state === 'idle' ? 'index' : 'faulted');
-  const text = active ? 'TX ' + wal.tx_id + (external ? ' · Other session' : '') : '';
-  $('tx-id').textContent = text;
+  const text = active ? 'TX ' + wal.tx_id : '';
+  $('tx-id').textContent = sessionName + (text ? ' · ' + text : '');
   const indicator = $('tx-indicator');
   indicator.className = wal.state;
   indicator.lastElementChild.textContent = text || (wal.state === 'faulted' ? 'Faulted' : 'Transactions');
@@ -1163,6 +1279,21 @@ function renderWal(data) {
     ['WAL size', number(wal.wal_bytes) + ' B'], ['Transaction ID', wal.tx_id ?? '—']
   ]);
   $('wal-summary').replaceChildren(stats);
+  $('snapshot-panel').hidden = !wal.mvcc;
+  if (wal.mvcc) {
+    const {current, oldest, active, retained_versions, conflicts} = wal.mvcc;
+    $('wal-summary').append(metrics([
+      ['Committed version', current], ['Oldest snapshot', oldest ?? '—'],
+      ['Retained versions', retained_versions], ['Write conflicts', conflicts]
+    ]));
+    $('active-snapshots').textContent = plural(active.length, 'active snapshot') +
+      (active.length ? ' · ' + active.map(v => 'TX ' + v.tx_id + ' @ ' + v.snapshot).join(' · ') : '');
+    $('read-views').replaceChildren(...['A','B'].map(name => {
+      const tx = states[name].wal;
+      const label = tx?.tx_id == null ? 'Auto-commit' : 'TX ' + tx.tx_id + ' @ ' + tx.snapshot;
+      return element(name === sessionName ? 'strong' : 'span', '', name + '  ' + label);
+    }));
+  }
   if (wal.state === 'faulted') $('wal-summary').append(element('div','log-warning',
     (wal.fault || 'Database faulted.') + ' Stop writing and reopen the database to recover.'));
   const host = $('wal-log');

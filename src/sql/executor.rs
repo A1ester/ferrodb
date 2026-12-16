@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
-use super::catalog::{encode, primary_key, Row, Scalar, Table};
+use super::catalog::{primary_key, record, version, Row, Scalar, Table};
 use super::parser::{Expr, Select, SelectMode, Statement};
 use super::plan::Plan;
 use super::{Database, Operator, QueryResult};
@@ -106,7 +106,11 @@ impl Database {
                 let mut tree = BPlusTree::open(table.root, table.order);
                 for row in rows {
                     let values = table.check_row(row)?;
-                    tree.insert(&mut self.pool, table.row_key(&values)?, encode(&values)?)?;
+                    let key = table.row_key(&values)?;
+                    tree.insert(&mut self.pool, key, record(&values, self.writer)?)?;
+                    if let Some(b) = &mut self.branch {
+                        b.mark(&name, key, None);
+                    }
                     table.maintain(&mut self.pool, None, Some(&values))?;
                     result.affected += 1;
                 }
@@ -287,6 +291,9 @@ impl Database {
                 .get(&mut self.pool, key)?
                 .context("missing row during mutation")?;
             let old = table.decode(key, &bytes)?;
+            if let Some(b) = &mut self.branch {
+                b.mark(name, key, Some(version(&bytes)?.0));
+            }
             if delete {
                 table.maintain(&mut self.pool, Some(&old), None)?;
                 ensure!(tree.delete(&mut self.pool, key)?, "missing key {key}");
@@ -296,7 +303,12 @@ impl Database {
                     row[*i] = value.clone();
                 }
                 let new_key = table.row_key(&row)?;
-                let encoded = encode(&row)?;
+                let encoded = record(&row, self.writer)?;
+                if key != new_key {
+                    if let Some(b) = &mut self.branch {
+                        b.mark(name, new_key, None);
+                    }
+                }
                 table.maintain(&mut self.pool, Some(&old), Some(&row))?;
                 if key == new_key {
                     tree.update(&mut self.pool, key, encoded)?;

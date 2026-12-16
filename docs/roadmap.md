@@ -1,0 +1,15 @@
+# Release ledger
+
+Each published tag requires format checks, strict Clippy, a full test run and an optimized build on Windows 11 and Ubuntu 22.04 under WSL. Benchmark figures are host observations in [benchmark.md](benchmark.md).
+
+| Release | Milestone | Windows / Linux | Status |
+| --- | --- | ---: | --- |
+| v0.3.0 | Composite indexes, joins, grouping and NULL | 84 / 84 | Released |
+| v0.4.0 | Snapshot isolation, page generations and key certification | 101 / 101 | Verified |
+| v0.5.0 | SQL expressions, constraints, spill and compaction | — | Planned |
+| v0.6.0 | PostgreSQL wire sessions | — | Planned |
+| v0.7.0 | Statistics, page integrity and differential generation | — | Planned |
+
+### v0.4.0
+
+Session branches share a disk-backed page directory. A single publisher certifies write sets and syncs the WAL. Exact key merging prevents phantom retargeting. Snapshot isolation allows write skew. SQLite 3.45.3 comparison with seed 987654 matched 504 queries and 9,362 rows across CLI and two HTTP sessions.

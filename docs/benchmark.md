@@ -1,4 +1,18 @@
-# FerroDB v0.3.0 benchmark
+# FerroDB benchmark
+
+## v0.4.0 concurrent snapshots
+
+Windows 11 x86-64, Core 9 270H, Rust 1.99.0 release. Run `cargo run --release --locked --example mvcc`. The [harness](../examples/mvcc.rs) opens an isolated database per run with 2,048 rows, tree order 32 and 16 frames per pool. A zero-capacity channel starts each pair of operations on separate threads. A pinned session probes the original secondary key while another session updates the same indexed value by primary key and commits. Timers around `Session::execute` include binding, planning, row processing and result creation, and include WAL sync for the writer. Setup, handshake and verification are outside the timers.
+
+| Run | Read mean / P50 / P95 (µs) | Write mean / P50 / P95 (µs) | Intervals before / after reader commit |
+| --- | ---: | ---: | ---: |
+| 1 | 57.44 / 51.6 / 85.9 | 2513.35 / 2532.2 / 3117.9 | 36 / 0 |
+| 2 | 57.48 / 57.2 / 76.3 | 2913.65 / 2830.8 / 4106.9 | 36 / 0 |
+| 3 | 84.07 / 79.9 / 138.2 | 4433.15 / 3740.4 / 8047.4 | 36 / 0 |
+
+Each run excludes four warm-up pairs and measures 32 more. The median of the run means was 57.48 µs for reads and 2913.65 µs for updates. All updates kept the long reader on its original key. After commit its next query saw the changed key. This workload measures one hot row with warmed caches. It does not estimate parallel writer throughput.
+
+## Archived v0.3.0 benchmark
 
 Measured on December 16, 2026 on Windows 11 (10.0.26300), Intel Core 9 270H, x86-64, Rust 1.99.0, release profile. Each of three independent runs opened a fresh temporary database per size with order 128, 64 cache frames (256 KiB) and one client. The [CLI example](../examples/benchmark.rs) and Studio use the [same harness](../src/benchmark.rs).
 

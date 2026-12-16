@@ -18,7 +18,7 @@ CLI / local HTTP studio
                          database + incremental WAL
 ```
 
-The pager holds an exclusive file lock until close. A second open fails while that lock is held. The studio shares a single database behind a mutex.
+The pager holds an exclusive file lock until close. A second open fails while that lock is held. Studio shares an Engine. Its owner lock serializes durable publication and checkpoint operations. Query execution uses a separate session branch.
 
 ## File format version 2
 
@@ -91,6 +91,18 @@ Integers sort across zero and text prefixes sort before longer strings, includin
 [Secondary pages](../src/btree/secondary_page.rs) reserve `t = min(1000, floor(4084 / (m − 1)) − 12)` inline bytes per key at order `m`. Each entry holds a u32 total length, up to `t` bytes, an overflow head if longer, and a right child ID on internal pages. This bounds the largest node by one page. The leaf owns the immutable suffix chain. An internal separator borrows its reference. [Rebalancing](../src/btree/secondary.rs) repairs parent minima and forward links, merges siblings or redistributes keys, and contracts a one-child root. Inspection validates level order, subtree minima and leaf links through the cache bypass.
 
 [CREATE INDEX](../src/sql/index.rs) builds a new tree from primary rows in batches of at most 256, ending a batch once encoded keys reach 1 MiB. It resumes at the next representable primary key, checks the source cardinality and installs the root in the catalog. The index name is unique across the database. INSERT adds every tuple. UPDATE deletes the old tuple and inserts its replacement when any indexed component or the primary key changes. DELETE removes the tuples before removing the row. DROP INDEX and DROP TABLE release leaf-owned overflow chains and tree pages to the same free list. Primary pages, secondary pages, allocation metadata and the catalog use a single commit record. Rollback restores the saved catalog together with page undo. Recovery therefore needs no separate index rebuild.
+
+## Snapshot isolation
+
+[Engine and Session](../src/sql/mvcc.rs) separate transaction IDs from publication order. A session pins an immutable generation and its catalog at BEGIN. Autocommit statements pin a read view for their operation. The registry tracks transaction ID, start sequence and the oldest active sequence. A view includes exactly the commits published through its start sequence plus its own changes. A reader that starts during WAL synchronization can still pin the prior generation.
+
+The `ff 46 43 54 34` catalog stores a creator ID high-water mark. New row payloads have marker `ff 52 34`, then little-endian u64 xmin and u64 xmax, followed by typed fields. Zero xmax denotes a live version. Unmarked legacy rows have creator zero. The old page stays immutable when a writer supersedes a row. Its expiration is recorded separately as the pair of creator and expirer IDs plus the ending commit sequence. Deletes, primary-key moves and reuse of a deleted key all participate in conflict tracking. Only current rows need durable storage. Process-local intervals expire with their readers and restart begins with no active snapshots.
+
+[Disk snapshots](../src/storage/snapshot.rs) copy the initial logical pages once into an anonymous scratch file. A two-level directory groups 256 page references per block. Subsequent commits share unchanged blocks and slots, storing only replaced pages. Slots carry CRC32 checks and return to the allocator when their last view releases them. Idle sessions retain weak frame identities. Rebinding invalidates replaced frames, including pages recycled through FREE. The scratch file can reach the database size plus the generations held by overlapping readers. Each session owns a separate LRU and private spill file.
+
+At commit a writer certifies its exact primary-key write set against intervals published since its start. A changed schema invalidates stale writers. DDL requires an unchanged base generation. With an unchanged base, the owner installs changed pages and allocation metadata. After disjoint commits, it merges final row images by key while maintaining all affected indexes. A range update therefore cannot capture a newly inserted phantom. The owner prepares the next page view, appends a single WAL transaction, syncs it, then publishes the view and ends old intervals. On failure the private branch is discarded. A durable I/O fault fences subsequent writes.
+
+The watermark drops conflict records once their end sequence is visible to the oldest reader. Physical scratch slots use reference reclamation independently. A checkpoint changes the durable base without invalidating any pinned view. A process restart recovers only committed WAL records. This is snapshot isolation. Transactions writing disjoint rows may still exhibit write skew.
 
 ## Cache and private writes
 
@@ -176,7 +188,7 @@ The [binder](../src/sql/relational/bind.rs) resolves each table alias in join or
 
 [HashAggregate](../src/sql/relational/aggregate.rs) maps encoded group keys to accumulator slots. NULL values group together. Projection, HAVING and ORDER BY share aggregate calls, including expressions absent from the select list. COUNT(*) counts rows. Column aggregates skip NULL inputs. Integer SUM uses an i128 accumulator and checks the final i64 result. AVG produces FLOAT. An ungrouped aggregate starts with one group even on empty input. Both counts return zero and other aggregates return NULL on an empty group. GROUP BY creates no groups for an empty input.
 
-The [relational executor](../src/sql/relational.rs) materializes input rows, join matches and grouped results in memory. HAVING precedes ordering and limiting. Multi-column sorts use each field’s own direction. Large joins can exceed the page cache budget because operator storage is separate. There is one writer and no MVCC.
+The [relational executor](../src/sql/relational.rs) materializes input rows, join matches and grouped results in memory. HAVING precedes ordering and limiting. Multi-column sorts use each field’s own direction. Large joins can exceed the page cache budget because operator storage is separate. A session reads each input from the same transaction snapshot.
 
 ## Studio inspection
 

@@ -124,6 +124,12 @@ impl Wal {
     pub fn dirty_pages(&self) -> usize {
         self.committed.len()
     }
+    pub(super) fn lsns(&self) -> BTreeMap<PageId, u64> {
+        self.committed
+            .iter()
+            .map(|(&id, loc)| (id, loc.lsn))
+            .collect()
+    }
     pub fn page_lsn(&self, id: PageId) -> Option<u64> {
         self.committed.get(&id).map(|loc| loc.lsn)
     }

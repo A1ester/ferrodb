@@ -1,6 +1,6 @@
 use super::{
     wal::{crc32, Wal},
-    Page, PageId, PAGE_SIZE,
+    Page, PageId, Snapshot, PAGE_SIZE,
 };
 use anyhow::{ensure, Context, Result};
 use std::fs::{File, OpenOptions};
@@ -90,10 +90,14 @@ pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+pub(super) enum Backing {
+    Writer(File, Box<Wal>),
+    Branch(Snapshot),
+}
+
 pub struct Pager {
-    file: File,
+    pub(super) backing: Backing,
     path: PathBuf,
-    pub(super) wal: Wal,
     pub(super) header: Header,
 }
 
@@ -139,9 +143,8 @@ impl Pager {
             "database length does not match the header"
         );
         Ok(Self {
-            file,
+            backing: Backing::Writer(file, Box::new(wal)),
             path: path.to_owned(),
-            wal,
             header,
         })
     }
@@ -197,21 +200,40 @@ impl Pager {
             .filter(|x| !x.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
     }
+    pub(super) fn branch(snap: &Snapshot) -> Self {
+        Self {
+            path: snap.path().to_owned(),
+            header: snap.header(),
+            backing: Backing::Branch(snap.clone()),
+        }
+    }
+    pub(super) fn writer(&mut self) -> Result<&mut Wal> {
+        match &mut self.backing {
+            Backing::Writer(_, wal) => Ok(wal),
+            Backing::Branch(_) => anyhow::bail!("a private snapshot cannot publish directly"),
+        }
+    }
     pub(super) fn checkpoint(&mut self) -> Result<u64> {
-        if self.wal.bytes() == 0 {
+        let Backing::Writer(file, wal) = &mut self.backing else {
+            return Ok(0);
+        };
+        if wal.bytes() == 0 {
             return Ok(0);
         }
-        self.wal.checkpoint()?;
-        self.wal.apply(&mut self.file, &mut self.header)
+        wal.checkpoint()?;
+        wal.apply(file, &mut self.header)
     }
     pub(super) fn read(&mut self, id: PageId) -> Result<Page> {
-        if let Some(page) = self.wal.read_page(id)? {
+        let (file, wal) = match &mut self.backing {
+            Backing::Branch(snap) => return snap.read(id),
+            Backing::Writer(file, wal) => (file, wal),
+        };
+        if let Some(page) = wal.read_page(id)? {
             return Ok(page);
         }
         let mut page = [0; PAGE_SIZE];
-        self.file.seek(SeekFrom::Start(id.offset()))?;
-        self.file
-            .read_exact(&mut page)
+        file.seek(SeekFrom::Start(id.offset()))?;
+        file.read_exact(&mut page)
             .with_context(|| format!("reading page {}", id.0))?;
         Ok(page)
     }

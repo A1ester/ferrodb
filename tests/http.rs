@@ -174,12 +174,9 @@ async fn sample_conflict_does_not_touch_existing_objects() -> Result<()> {
 #[tokio::test]
 async fn failed_rollback_exposes_only_diagnostics_and_never_republishes() -> Result<()> {
     use std::fs;
-    let (dir, router) = app()?;
-    sql(
-        &router,
-        "BEGIN; CREATE TABLE transient (id INT PRIMARY KEY)",
-    )
-    .await?;
+    let dir = tempfile::tempdir()?;
+    let mut master = Database::open(dir.path().join("studio.db"), 4, 4)?;
+    master.execute_batch("BEGIN; CREATE TABLE transient(id INT PRIMARY KEY)")?;
     let db = dir.path().join("studio.db");
     let wal = dir.path().join("studio.db.wal");
     //Simulate storage damage between BEGIN and ROLLBACK.
@@ -187,8 +184,8 @@ async fn failed_rollback_exposes_only_diagnostics_and_never_republishes() -> Res
     file.set_len(0)?;
     drop(file);
     let tx = "/api/transaction";
-    let (status, _) = send(&router, tx, Some(json!({"action":"rollback"}))).await?;
-    assert_eq!(status, 500);
+    assert!(master.execute("ROLLBACK").is_err());
+    let router = web::router(Arc::new(Mutex::new(master)), 4);
     assert_eq!(ok(&router, "/api/wal", None).await?["state"], "faulted");
     for (url, body) in [
         ("/api/status", None),
@@ -285,24 +282,41 @@ async fn transactions_follow_the_session_even_for_raw_sql() -> Result<()> {
             .0,
         200
     );
-    for (uri, data) in [
-        ("/api/status", None),
-        ("/api/page/0", None),
-        ("/api/btree/pending", None),
-        ("/api/btree/pending?index=idx_pending", None),
-        ("/api/tree?table=pending", None),
-        ("/api/next-key?table=pending", None),
-        (control, Some(json!({"action":"commit"}))),
-        ("/api/query", Some(json!({"sql":"ROLLBACK"}))),
-        ("/api/checkpoint", Some(json!({}))),
-        ("/api/sample", Some(json!({}))),
-    ] {
-        assert_eq!(send_as(&router, uri, data, &other).await?.0, 409, "{uri}");
-    }
-    assert_eq!(send(&router, "/api/status", None).await?.0, 409);
+    //Uncommitted DDL is only visible through the owner's snapshot.
+    assert_eq!(
+        send_as(&router, "/api/status", None, &other).await?.1["tables"],
+        json!([])
+    );
+    assert_eq!(send_as(&router, "/api/page/0", None, &other).await?.0, 200);
+    assert_eq!(
+        send_as(&router, "/api/btree/pending", None, &other)
+            .await?
+            .0,
+        400
+    );
+    assert_eq!(
+        send_as(&router, "/api/tree?table=pending", None, &mine)
+            .await?
+            .0,
+        200
+    );
+    assert_eq!(ok(&router, "/api/status", None).await?["tables"], json!([]));
     assert_eq!(
         send_as(&router, "/api/wal", None, &other).await?.1["owned"],
         false
+    );
+    assert_eq!(
+        send_as(&router, "/api/checkpoint", Some(json!({})), &mine)
+            .await?
+            .0,
+        409
+    );
+    let stolen = [other[0], ("x-ferro-tx", tx.as_str())];
+    assert_eq!(
+        send_as(&router, control, Some(json!({"action":"commit"})), &stolen)
+            .await?
+            .0,
+        409
     );
     let (_, rolled) = send_as(
         &router,
@@ -328,14 +342,15 @@ async fn transactions_follow_the_session_even_for_raw_sql() -> Result<()> {
         send_as(&router, control, Some(json!({"action":"commit"})), &mine)
             .await?
             .0,
-        409
+        400
     );
     let (_, committed) =
         send_as(&router, control, Some(json!({"action":"commit"})), &other).await?;
     assert_eq!(committed["state"], "idle");
     assert!(committed["wal_bytes"].as_u64().unwrap() > 0);
     let events = committed["events"].as_array().unwrap();
-    for tag in ["BEGIN", "ROLLBACK", "PAGE_WRITE", "COMMIT"] {
+    //Private rollbacks never touch the durable WAL.
+    for tag in ["BEGIN", "PAGE_WRITE", "COMMIT"] {
         assert!(
             events.iter().any(|e| e["kind"] == tag),
             "{tag} missing in {events:?}"
@@ -350,6 +365,137 @@ async fn transactions_follow_the_session_even_for_raw_sql() -> Result<()> {
     assert_eq!(checkpoint["lsn"], checkpoint["checkpoint_lsn"]);
     assert_eq!(
         send(&router, control, Some(json!({"action":"bogus"})))
+            .await?
+            .0,
+        400
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_mvcc_publish_blocks_other_sessions() -> Result<()> {
+    let (dir, router) = app()?;
+    sql(
+        &router,
+        "CREATE TABLE data (id INT PRIMARY KEY); BEGIN; INSERT INTO data VALUES(1)",
+    )
+    .await?;
+    let wal = dir.path().join("studio.db.wal");
+    let file = std::fs::OpenOptions::new().write(true).open(&wal)?;
+    assert!(file.metadata()?.len() > 0);
+    file.set_len(0)?;
+    drop(file);
+    assert_eq!(
+        send(
+            &router,
+            "/api/transaction",
+            Some(json!({"action":"commit"}))
+        )
+        .await?
+        .0,
+        500
+    );
+    let other = [("x-ferro-session", "other")];
+    assert_eq!(
+        send_as(&router, "/api/wal", None, &other).await?.1["state"],
+        "faulted"
+    );
+    assert_eq!(send_as(&router, "/api/status", None, &other).await?.0, 503);
+    assert_eq!(
+        send_as(
+            &router,
+            "/api/query",
+            Some(json!({"sql":"CREATE TABLE retry(id INT PRIMARY KEY)"})),
+            &other
+        )
+        .await?
+        .0,
+        503
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshots_and_index_visibility_are_session_local() -> Result<()> {
+    let (_dir, router) = app()?;
+    let a = [("x-ferro-session", "writer")];
+    let b = [("x-ferro-session", "reader")];
+    let tx = "/api/transaction";
+    let stmt = "/api/query";
+    let probe = "/api/probe?table=t&key=1";
+    let tree = "/api/btree/t?index=by_name";
+    sql(&router,"CREATE TABLE t(id INT PRIMARY KEY,name TEXT); INSERT INTO t VALUES(1,'A'),(2,'B'),(3,'C'); CREATE INDEX by_name ON t(name)").await?;
+    let (writer, reader) = tokio::join!(
+        send_as(&router, tx, Some(json!({"action":"begin"})), &a),
+        send_as(&router, tx, Some(json!({"action":"begin"})), &b)
+    );
+    let (writer, reader) = (writer?.1, reader?.1);
+    assert_ne!(writer["tx_id"], reader["tx_id"]);
+    assert_eq!(writer["snapshot"], reader["snapshot"]);
+    assert!(writer["snapshot"].is_number());
+    assert_eq!(
+        send_as(
+            &router,
+            stmt,
+            Some(json!({"sql":"UPDATE t SET name='new' WHERE id=1"})),
+            &a
+        )
+        .await?
+        .0,
+        200
+    );
+    assert_eq!(
+        send_as(&router, probe, None, &a).await?.1["row"],
+        json!([1, "new"])
+    );
+    assert_eq!(
+        send_as(&router, probe, None, &b).await?.1["row"],
+        json!([1, "A"])
+    );
+    let previous = send_as(&router, tree, None, &b).await?.1;
+    let changed = send_as(&router, tree, None, &a).await?.1;
+    assert_ne!(previous["levels"], changed["levels"]);
+    assert_eq!(
+        send_as(&router, tx, Some(json!({"action":"commit"})), &a)
+            .await?
+            .0,
+        200
+    );
+    assert_eq!(
+        send_as(&router, probe, None, &b).await?.1["row"],
+        json!([1, "A"])
+    );
+    assert_eq!(send_as(&router, tree, None, &b).await?.1, previous);
+    assert_eq!(ok(&router, tree, None).await?, changed);
+    let pinned = send_as(&router, "/api/wal", None, &b).await?.1;
+    assert_eq!(pinned["mvcc"]["oldest"], reader["snapshot"]);
+    assert_eq!(pinned["mvcc"]["active"].as_array().unwrap().len(), 1);
+    assert_eq!(pinned["mvcc"]["active"][0]["tx_id"], reader["tx_id"]);
+    assert!(pinned["mvcc"]["retained_versions"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        send_as(
+            &router,
+            stmt,
+            Some(json!({"sql":"DELETE FROM t WHERE id=1"})),
+            &b
+        )
+        .await?
+        .0,
+        200
+    );
+    let (code, error) = send_as(&router, stmt, Some(json!({"sql":"COMMIT"})), &b).await?;
+    assert_eq!(code, 409, "{error}");
+    let idle = send_as(&router, "/api/wal", None, &b).await?.1;
+    assert_eq!(idle["state"], "idle");
+    assert_eq!(idle["mvcc"]["conflicts"], 1);
+    assert_eq!(idle["mvcc"]["retained_versions"], 0);
+    assert_eq!(
+        send_as(&router, probe, None, &b).await?.1["row"],
+        json!([1, "new"])
+    );
+    assert!(ok(&router, "/api/probe?table=t&key=-1", None).await?["row"].is_null());
+    assert_eq!(
+        send(&router, "/api/probe?table=t%3BDROP%20TABLE%20t&key=1", None)
             .await?
             .0,
         400

@@ -8,6 +8,8 @@ mod catalog;
 mod executor;
 mod index;
 mod lexer;
+mod mvcc;
+pub use mvcc::{Engine, Session};
 mod parser;
 mod plan;
 mod predicate;
@@ -76,6 +78,8 @@ pub struct Database {
     transaction_catalog: Option<Catalog>,
     catalog_dirty: bool,
     order: usize,
+    branch: Option<mvcc::Workspace>,
+    writer: u64,
 }
 
 impl Database {
@@ -93,6 +97,8 @@ impl Database {
             transaction_catalog: None,
             catalog_dirty: false,
             order,
+            branch: None,
+            writer: 0,
         })
     }
 
@@ -134,6 +140,9 @@ impl Database {
             !self.in_transaction(),
             "cannot checkpoint inside a transaction"
         );
+        if let Some(branch) = &self.branch {
+            return branch.engine.checkpoint();
+        }
         self.pool.checkpoint()
     }
 
@@ -184,6 +193,9 @@ impl Database {
             !self.pool.is_faulted(),
             "database is faulted, reopen it to recover"
         );
+        if !self.in_transaction() {
+            self.renew()?;
+        }
         let before = self.pool.disk_reads();
         self.pool.start_trace();
         let outcome = self.dispatch(statement);
@@ -203,6 +215,16 @@ impl Database {
         if implicit {
             self.begin()?;
         }
+        if writing
+            && !matches!(
+                statement,
+                Statement::Insert(..) | Statement::Update(..) | Statement::Delete(..)
+            )
+        {
+            if let Some(ws) = &mut self.branch {
+                ws.ddl = true;
+            }
+        }
         let result = self.evaluate(statement)?;
         self.catalog_dirty |= writing;
         if implicit {
@@ -213,6 +235,14 @@ impl Database {
 
     fn begin(&mut self) -> Result<()> {
         ensure!(!self.in_transaction(), "transaction already active");
+        self.writer = match &self.branch {
+            Some(ws) => ws.id,
+            None => self
+                .catalog
+                .1
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("transaction IDs exhausted"))?,
+        };
         self.pool.begin()?;
         self.transaction_catalog = Some(self.catalog.clone());
         self.catalog_dirty = false;
@@ -221,7 +251,11 @@ impl Database {
 
     fn commit(&mut self) -> Result<()> {
         ensure!(self.in_transaction(), "no active transaction");
+        if self.branch.is_some() {
+            return self.publish_branch();
+        }
         if self.catalog_dirty {
+            self.catalog.1 = self.catalog.1.max(self.writer);
             self.pool.save_catalog(&self.catalog.bytes()?)?;
         }
         self.pool.commit()?;
@@ -236,6 +270,8 @@ impl Database {
             .take()
             .ok_or_else(|| anyhow::anyhow!("no active transaction"))?;
         self.catalog_dirty = false;
-        self.pool.rollback()
+        self.pool.rollback()?;
+        self.end_view();
+        Ok(())
     }
 }

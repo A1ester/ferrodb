@@ -53,6 +53,10 @@
           <button id="sidebar" class="icon-button" aria-label="Toggle schema explorer" title="Toggle schema explorer"><i data-icon="sidebar"></i></button>
           <div id="documents" class="row"></div>
           <button id="new" class="icon-button" title="New SQL tab" aria-label="New SQL tab"><i data-icon="plus"></i></button>
+          <div id="sessions" role="group" aria-label="Transaction session">
+            <button data-session="A" aria-pressed="true" title="Independent session A"><span>Session </span>A</button>
+            <button data-session="B" aria-pressed="false" title="Independent session B"><span>Session </span>B</button>
+          </div>
           <button id="tx-indicator" title="Open Transactions / WAL"><i data-icon="log"></i><span>Transactions</span></button>
           <button id="history-toggle" aria-expanded="false" aria-controls="history"><i data-icon="history"></i>History<i data-icon="down"></i></button>
         </div>
@@ -170,6 +174,25 @@
           </div>
           <div class="scroll">
             <div id="wal-summary"></div>
+            <section id="snapshot-panel">
+              <div class="row log-label"><span class="caps">Snapshot isolation</span><span id="active-snapshots" class="muted"></span></div>
+              <div class="row" id="probe-tools">
+                <span id="read-views"></span>
+                <form id="probe-form" class="row">
+                  <select id="probe-table" aria-label="Compare table"></select>
+                  <label for="probe-key">PK</label>
+                  <input id="probe-key" inputmode="numeric" value="1" pattern="-?[0-9]+" required title="Primary key">
+                  <button id="probe-go" title="Read this row in both sessions. Both lookups count toward cache statistics.">Compare A / B</button>
+                </form>
+              </div>
+              <div id="probe-result" aria-live="polite"></div>
+              <details id="probe-help">
+                <summary>Try a repeatable read with sample orders</summary>
+                Begin B, switch to A and begin A. Execute <code>UPDATE orders SET status='Review' WHERE id=1;</code>
+                in A. Compare order 1 before and after committing A. B keeps its first snapshot until it ends.
+                Roll back B and compare again to see the committed row.
+              </details>
+            </section>
             <div class="row log-label"><span class="caps">Recent WAL events</span><span class="push"></span><span class="muted" id="db-uuid"></span></div>
             <div id="wal-log"></div>
           </div>
