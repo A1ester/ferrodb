@@ -1,5 +1,4 @@
-use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -15,6 +14,9 @@ use crate::storage::BufferPool;
 impl Database {
     pub(super) fn evaluate(&mut self, statement: Statement) -> Result<QueryResult> {
         match statement {
+            Statement::Extended(query) => self.extended(*query),
+            Statement::Ddl(cmd) => self.ddl(*cmd),
+            Statement::Vacuum => self.vacuum(),
             Statement::Begin => {
                 self.begin()?;
                 Ok(QueryResult::new("BEGIN", None))
@@ -86,6 +88,7 @@ impl Database {
                         order: self.order,
                         rows: 0,
                         indexes: Vec::new(),
+                        rules: Default::default(),
                     },
                 );
                 Ok(result)
@@ -180,15 +183,15 @@ impl Database {
             );
             let limit = select.limit.unwrap_or(usize::MAX);
             (metrics.output, metrics.project) = if let Some((column, desc)) = sort {
-                let sorted = order_rows(rows, column, desc, select.limit)?;
-                metrics.sort = start.elapsed();
-                project(
-                    sorted.into_iter().map(|rank| Ok(rank.row)),
-                    &projection,
-                    limit,
-                    mode,
+                let sorted = super::spill::sort(
+                    rows,
+                    &[(column, desc)],
+                    select.limit,
+                    self.work_mem,
                     &mut result,
-                )
+                )?;
+                metrics.sort = start.elapsed();
+                project(sorted, &projection, limit, mode, &mut result)
             } else {
                 project(rows, &projection, limit, mode, &mut result)
             }?;
@@ -339,21 +342,21 @@ impl QueryResult {
 }
 
 #[derive(Default)]
-struct ScanMetrics {
-    scanned: usize,
+pub(super) struct ScanMetrics {
+    pub(super) scanned: usize,
     matched: usize,
     read: Duration,
     filter: Duration,
 }
 
 #[derive(Default)]
-struct Metrics {
-    scan: ScanMetrics,
+pub(super) struct Metrics {
+    pub(super) scan: ScanMetrics,
     sort: Duration,
     project: Duration,
     total: Duration,
     output: usize,
-    pages: u64,
+    pub(super) pages: u64,
 }
 
 impl Metrics {
@@ -378,7 +381,7 @@ impl Metrics {
         }
     }
 
-    fn input(&self, plan: &Plan, mode: SelectMode) -> Operator {
+    pub(super) fn input(&self, plan: &Plan, mode: SelectMode) -> Operator {
         let mut op = self.node(
             mode,
             plan.name(),
@@ -432,7 +435,7 @@ impl Metrics {
 
 //Only ANALYZE pays for per-row clocks. Filter is a pull adapter, so Take can
 //stop it before loading the next leaf, overflow chain or disjoint interval.
-fn scan<'a>(
+pub(super) fn scan<'a>(
     pool: &'a mut BufferPool,
     tree: &'a BPlusTree,
     table: &'a Table,
@@ -485,36 +488,6 @@ fn scan<'a>(
     })
 }
 
-//Relational operators consume the same access paths and residual predicates.
-pub(super) fn read_input(
-    pool: &mut BufferPool,
-    table: &Table,
-    plan: &Plan,
-    mode: SelectMode,
-) -> Result<(Vec<Row>, Operator, usize)> {
-    let mut metrics = Metrics::default();
-    let mut rows = vec![];
-    if mode != SelectMode::Explain {
-        let before = pool.page_visits();
-        let tree = BPlusTree::open(table.root, table.order);
-        rows = scan(
-            pool,
-            &tree,
-            table,
-            plan,
-            &mut metrics.scan,
-            mode == SelectMode::Analyze,
-        )
-        .collect::<Result<_>>()?;
-        metrics.pages = pool.page_visits() - before;
-    }
-    let mut input = metrics.input(plan, mode);
-    if input.details.is_none() {
-        input.details = Some(table.name.clone());
-    }
-    Ok((rows, input, metrics.scan.scanned))
-}
-
 fn project(
     rows: impl Iterator<Item = Result<Row>>,
     columns: &[usize],
@@ -538,66 +511,4 @@ fn project(
         count += 1;
     }
     Ok((count, elapsed))
-}
-
-//Rows in one ranking all use the same bound column and direction. Input
-//position preserves the chosen access order for equal sort keys.
-struct Ranked {
-    row: Row,
-    column: usize,
-    descending: bool,
-    position: usize,
-}
-
-impl Ord for Ranked {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let cmp = self.row[self.column].compare(&other.row[other.column]);
-        let directed = if self.descending { cmp.reverse() } else { cmp };
-        directed.then_with(|| self.position.cmp(&other.position))
-    }
-}
-impl PartialOrd for Ranked {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for Ranked {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Ranked {}
-
-fn order_rows(
-    rows: impl Iterator<Item = Result<Row>>,
-    column: usize,
-    descending: bool,
-    limit: Option<usize>,
-) -> Result<Vec<Ranked>> {
-    let ranked = rows.enumerate().map(|(position, row)| {
-        row.map(|row| Ranked {
-            row,
-            column,
-            descending,
-            position,
-        })
-    });
-    if let Some(n) = limit {
-        let mut top = BinaryHeap::new();
-        for item in ranked {
-            let item = item?;
-            if top.len() < n {
-                top.push(item);
-            } else if let Some(mut worst) = top.peek_mut() {
-                if item < *worst {
-                    *worst = item;
-                }
-            }
-        }
-        Ok(top.into_sorted_vec())
-    } else {
-        let mut all = ranked.collect::<Result<Vec<_>>>()?;
-        all.sort_unstable();
-        Ok(all)
-    }
 }

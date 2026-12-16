@@ -62,6 +62,39 @@ def serial_workload(seed, rounds):
         yield "ROLLBACK"
 
 
+    #Exercise DDL and defaults on the same file as the random workload.
+    yield "CREATE TABLE groups5(id INT PRIMARY KEY, name TEXT UNIQUE)"
+    yield "INSERT INTO groups5 VALUES(1,'A'),(2,'B')"
+    yield ("CREATE TABLE orders5(id INT PRIMARY KEY, code TEXT UNIQUE, "
+           "parent INT REFERENCES groups5(id), qty INT NOT NULL DEFAULT 3 CHECK(qty>=0))")
+    yield "INSERT INTO orders5(id,code,parent) VALUES(1,'p',1),(2,'q',2),(3,NULL,NULL)"
+    yield "ALTER TABLE orders5 ADD COLUMN note TEXT DEFAULT 'ok'"
+    yield "SELECT * FROM orders5 ORDER BY id"
+    yield "BEGIN"
+    yield "UPDATE orders5 SET qty=qty*3-1 WHERE id IN (1,2)"
+    yield "SELECT id,qty,note||'!' FROM orders5 ORDER BY id"
+    yield "ROLLBACK"
+    yield "ALTER TABLE orders5 RENAME COLUMN note TO title"
+    yield "SELECT * FROM orders5 ORDER BY id"
+    yield "ALTER TABLE orders5 DROP COLUMN title"
+    yield "ALTER TABLE orders5 RENAME TO sales5"
+    yield "SELECT * FROM sales5 ORDER BY id"
+    for _ in range(rounds):
+        lo, hi = rng.randint(-6, 0), rng.randint(1, 5)
+        yield (f"SELECT DISTINCT grp, tag FROM a WHERE val BETWEEN {lo} AND {hi} "
+               "ORDER BY grp,tag LIMIT 9 OFFSET 2")
+        yield (f"SELECT id, (val+2)*3, val%3, val/2, tag||'!' FROM a WHERE grp IN "
+               f"({lo},{hi},NULL) ORDER BY id")
+        yield (f"SELECT id,CASE WHEN grp>{lo} THEN 'high' WHEN grp IS NULL THEN 'empty' "
+               "ELSE 'low' END FROM a WHERE tag LIKE 'p%' ORDER BY id LIMIT 11 OFFSET 3")
+        yield (f"WITH q AS (SELECT id,grp FROM a WHERE val<{hi}) SELECT grp,COUNT(*) "
+               "FROM q GROUP BY grp ORDER BY grp")
+        yield (f"SELECT id FROM a WHERE val=(SELECT MAX(val) FROM b WHERE grp>={lo}) ORDER BY id")
+        yield "SELECT id FROM a WHERE val NOT IN (1,NULL,2) OR tag NOT LIKE '_a%' ORDER BY id LIMIT 21"
+        yield (f"SELECT id FROM a WHERE grp NOT BETWEEN {lo} AND {hi} AND val IN "
+               "(SELECT val FROM b WHERE id<9) ORDER BY id LIMIT 19")
+
+
 def equal(sql, actual, expected):
     if actual == expected:
         return
@@ -73,14 +106,15 @@ def equal(sql, actual, expected):
 def serial(exe, workdir, seed, rounds):
     statements = list(serial_workload(seed, rounds))
     output = subprocess.run(
-        [exe, "--cli", "--db", workdir / "serial.db", "--cache", "3", "--order", "5"],
-        input=";\n".join(statements) + ";\n", capture_output=True, encoding="utf8", timeout=120,
+        [exe, "--cli", "--db", workdir / "serial.db", "--cache", "3", "--order", "5", "--work-mem", "65536"],
+        input=";\n".join(statements) + ";\n", capture_output=True, encoding="utf8", timeout=300,
     )
     if output.returncode:
         raise RuntimeError(output.stderr)
     buffer = []
     index = queries = rows = 0
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as ref:
+        ref.execute("PRAGMA foreign_keys=ON")
         for line in output.stdout.splitlines():
             match = SUMMARY.match(line)
             if not match:
@@ -199,7 +233,7 @@ def main():
         parser.error("--rounds must be positive")
     exe = args.exe.resolve(strict=True)
     report = {"sqlite": sqlite3.sqlite_version, "seed": args.seed, "rounds": args.rounds}
-    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+    with tempfile.TemporaryDirectory(dir=ROOT / "target" if os.name == "nt" else None) as tmp:
         report["cli"] = serial(exe, Path(tmp), args.seed, args.rounds)
         if not args.cli_only:
             report["sessions"] = snapshots(exe, Path(tmp), args.seed, args.rounds)

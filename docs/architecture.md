@@ -188,7 +188,7 @@ The [binder](../src/sql/relational/bind.rs) resolves each table alias in join or
 
 [HashAggregate](../src/sql/relational/aggregate.rs) maps encoded group keys to accumulator slots. NULL values group together. Projection, HAVING and ORDER BY share aggregate calls, including expressions absent from the select list. COUNT(*) counts rows. Column aggregates skip NULL inputs. Integer SUM uses an i128 accumulator and checks the final i64 result. AVG produces FLOAT. An ungrouped aggregate starts with one group even on empty input. Both counts return zero and other aggregates return NULL on an empty group. GROUP BY creates no groups for an empty input.
 
-The [relational executor](../src/sql/relational.rs) materializes input rows, join matches and grouped results in memory. HAVING precedes ordering and limiting. Multi-column sorts use each field’s own direction. Large joins can exceed the page cache budget because operator storage is separate. A session reads each input from the same transaction snapshot.
+The [relational executor](../src/sql/relational.rs) can materialize input rows, join matches and grouped results in anonymous scratch files. HAVING precedes ordering and limiting. Multi-column sorts use each field’s own direction. Large joins can exceed the page cache budget because operator storage is separate. A session reads each input from the same transaction snapshot.
 
 ## Studio inspection
 
@@ -204,3 +204,23 @@ The [relational executor](../src/sql/relational.rs) materializes input rows, joi
 | `GET /api/next-key?table=orders` | Suggested key from the rightmost leaf |
 
 Tree and page inspection use `BufferPool::peek` without admission, eviction, counter increments or recency changes. [Page Inspector](../src/web/page.rs) parses the same 4 KiB bytes shown in the hex and ASCII panes. Page zero shows an encoded view of the current header. A dirty page can differ from the base file. Page LSN identifies its most recent committed WAL image while indexed. A missing value means no such image is currently indexed. Buffer inspection shows current frame state, while tree highlights use the query's captured page visits.
+
+## Expressions, constraints and DDL
+
+Simple statements retain the original [bound access paths](../src/sql/plan.rs). The [expression parser](../src/sql/expr/parse.rs) handles arithmetic, concatenation, CASE, predicates, aliases, nonrecursive WITH, subqueries, DISTINCT and OFFSET. The [runtime](../src/sql/expr/run.rs) evaluates scalar expressions in row scopes that can reference enclosing queries. CASE evaluates the selected branch. Division by zero produces NULL. Extended joins can use a nested loop over rewindable buffers. Simple equijoins continue to use the smaller-side hash path.
+
+The `FCT5` catalog persists default values, CHECK tokens, foreign key definitions and the unique-index registry. Legacy catalogs load with no added constraints. [Index maintenance](../src/sql/index.rs) checks a unique prefix before inserting its primary-key suffix. A tuple containing NULL bypasses the uniqueness probe. CHECK rejects False and permits Unknown. [Foreign keys](../src/sql/ddl.rs) require primary or unique parent keys. Immediate MATCH SIMPLE checks skip a reference containing NULL. A statement scans referencing tables in batches, probing their parent trees. The same validation runs again when the publisher merges disjoint key updates, preventing a concurrent parent delete from leaving a dangling child.
+
+Adding or dropping a column rewrites the clustered records in the current transaction. Index definitions track retained column positions. Renames update dependent definitions. Unsupported dependent drops fail before publication. A constraint failure uses normal transaction undo.
+
+## Bounded external operators
+
+The default workspace target is 8 MiB per operator. [Row buffers](../src/sql/spill.rs) charge estimated row storage, including text and hash overhead. Anonymous temporary files contain length-prefixed rows. Operator drops close files on normal completion and errors. Stable external sorting forms ordered runs and alternates pairs of input and output tapes for each merge pass. LIMIT can stop the final output stream. A hash join partitions both inputs consistently. A skewed partition is processed in blocks with rescans of the other side. Aggregation can sort an oversized partition and fold equal adjacent keys. The cost of skew is additional I/O.
+
+`spill_bytes` counts bytes written including run framing, and `spill_files` counts file creations. These totals exclude the storage engine's private WAL staging. The budget is an intermediate working target, not a process RSS cap. The current decoded row, an oversized value, minimum accumulator state, OS and I/O buffers and final client results require additional memory.
+
+## Physical compaction
+
+[Vacuum](../src/sql/vacuum.rs) checkpoints the base and pins a disk snapshot. It resets a private page layout, packs sorted primary records into leaves, balances the final split and builds parent levels from subtree minima. [Secondary construction](../src/btree/bulk.rs) follows the prior ordered leaf chain, fetches each primary row and regenerates sorted tuples, including overflow suffixes. A fresh catalog records all new roots. The result has no FREE chain.
+
+Shortening a file requires a committed WAL image for every surviving non-header page. Replay validates that coverage before rewriting or truncating the base file. It syncs the shortened data, publishes the new header and only then recycles the log. A crash between truncation and header replacement replays from the old header and full WAL. Existing readers keep their pinned generation. Stale writers must restart after the physical layout changes.

@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
+use super::lexer::Token;
 use crate::storage::{BufferPool, PageId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +123,23 @@ pub(super) struct Table {
     pub root: PageId,
     pub rows: usize,
     pub indexes: Vec<Index>,
+    pub rules: Rules,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(super) struct Rules {
+    pub defaults: BTreeMap<String, Scalar>,
+    pub checks: Vec<Vec<Token>>,
+    pub foreign: Vec<ForeignKey>,
+    //The boolean protects UNIQUE constraints from standalone DROP INDEX.
+    pub unique: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct ForeignKey {
+    pub columns: Vec<String>,
+    pub parent: String,
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,6 +152,27 @@ pub(super) struct Index {
 pub(super) type Row = Vec<Scalar>;
 
 impl Table {
+    pub fn unique(&self, name: &str) -> bool {
+        self.rules.unique.contains_key(&name.to_ascii_lowercase())
+    }
+    pub fn check_predicates(&self, row: &[Scalar]) -> Result<()> {
+        if self.rules.checks.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        for expr in &self.rules.checks {
+            ensure!(
+                super::expr::check(expr, &names, row)?,
+                "CHECK constraint failed: {}",
+                self.name
+            );
+        }
+        Ok(())
+    }
     pub fn index(&self, column: &str) -> Result<usize> {
         let column = if let Some((qualifier, name)) = column.split_once('.') {
             ensure!(
@@ -231,7 +270,33 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 pub(super) struct Catalog(pub BTreeMap<String, Table>, pub u64);
 
 //0xff cannot start a bincode varint map length. Row tags 0..=2 are unchanged.
-const SIGNATURE: &[u8] = b"\xffFCT4";
+const SIGNATURE: &[u8] = b"\xffFCT5";
+
+//Prior catalogs stored secondary trees but no constraint descriptor.
+#[derive(Deserialize)]
+struct V4Table {
+    name: String,
+    columns: Vec<Column>,
+    key: usize,
+    order: usize,
+    root: PageId,
+    rows: usize,
+    indexes: Vec<Index>,
+}
+impl From<V4Table> for Table {
+    fn from(t: V4Table) -> Self {
+        Self {
+            name: t.name,
+            columns: t.columns,
+            key: t.key,
+            order: t.order,
+            root: t.root,
+            rows: t.rows,
+            indexes: t.indexes,
+            rules: Rules::default(),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct OldColumn {
@@ -281,6 +346,7 @@ impl Catalog {
                             root: t.root,
                             rows: t.rows,
                             indexes: vec![],
+                            rules: Rules::default(),
                         },
                     )
                 })
@@ -296,7 +362,20 @@ impl Catalog {
         }
         let catalog: Self = match bytes.strip_prefix(SIGNATURE) {
             Some(data) => decode(data).context("invalid catalog encoding")?,
-            None if bytes.starts_with(b"\xffFCT3") => Self(decode(&bytes[5..])?, 0),
+            None if bytes.starts_with(b"\xffFCT3") || bytes.starts_with(b"\xffFCT4") => {
+                let (tables, last): (BTreeMap<String, V4Table>, u64) = if bytes[4] == b'4' {
+                    decode(&bytes[5..])?
+                } else {
+                    (decode(&bytes[5..])?, 0)
+                };
+                Self(
+                    tables
+                        .into_iter()
+                        .map(|(name, old)| (name, old.into()))
+                        .collect(),
+                    last,
+                )
+            }
             None => Self::from_legacy(&bytes)?,
         };
         let mut names = HashSet::new();
@@ -327,6 +406,7 @@ impl Catalog {
                 );
             }
         }
+        catalog.validate_rules()?;
         Ok(catalog)
     }
 

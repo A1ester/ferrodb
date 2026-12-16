@@ -16,7 +16,7 @@ pub(super) struct Ancestor {
 impl Leaf {
     //Each half must fit both the configured order and the byte budget.
     //Minimize the larger occupancy difference in normalized units.
-    fn split_point(&self, order: usize) -> Result<usize> {
+    pub(super) fn split_point(&self, order: usize) -> Result<usize> {
         let total = self.bytes();
         let n = self.entries.len();
         let mut left = 0;

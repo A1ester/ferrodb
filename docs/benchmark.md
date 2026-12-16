@@ -1,5 +1,19 @@
 # FerroDB benchmark
 
+## v0.5.0 external operators and compaction
+
+Windows 11 x86-64, Core 9 270H, Rust 1.99.0 release. Run `cargo run --release --locked --example spill`. The [comparison](../examples/spill.rs) uses 10,000 rows, 256 groups, a 256-row dimension, order 64 and 64 frames. Each case starts with a warm-up pair, then takes five paired measurements with alternating budget order. Times are medians for full `Database::execute` calls including result construction. Output equality is checked outside the timers.
+
+| Query | Result rows | 64 MiB (ms) | 64 KiB (ms) | Temporary files | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sort | 10,000 | 16.063 | 73.815 | 13 | 1,382,392 |
+| Group with count and sum, ordered | 256 | 13.643 | 170.137 | 137 | 1,221,479 |
+| Hash join, ordered | 10,000 | 27.058 | 187.687 | 30 | 3,539,372 |
+
+The final two columns describe the final 64 KiB execution including output ordering. All 64 MiB runs wrote zero spill bytes. File counts are cumulative creations. These figures measure the time cost of bounding intermediate buffers on this machine. They exclude setup and do not measure peak process memory.
+
+Run `cargo run --release --locked --example vacuum`. The [compaction case](../examples/vacuum.rs) uses 16 frames, order 64, a unique text index and a checked integer default. It inserts 10,000 records, deletes 8,000 and checkpoints. One timed VACUUM reduced the main file from 2,613,248 to 278,528 bytes in 76.287 ms. Reopening verified the 2,000 surviving rows, sum, unique rejection and an indexed read. The sizes exclude temporary files and the WAL. The savings depend on the initial occupancy.
+
 ## v0.4.0 concurrent snapshots
 
 Windows 11 x86-64, Core 9 270H, Rust 1.99.0 release. Run `cargo run --release --locked --example mvcc`. The [harness](../examples/mvcc.rs) opens an isolated database per run with 2,048 rows, tree order 32 and 16 frames per pool. A zero-capacity channel starts each pair of operations on separate threads. A pinned session probes the original secondary key while another session updates the same indexed value by primary key and commits. Timers around `Session::execute` include binding, planning, row processing and result creation, and include WAL sync for the writer. Setup, handshake and verification are outside the timers.

@@ -14,6 +14,7 @@ struct Generation {
     pages: Snapshot,
     catalog: Catalog,
     capacity: usize,
+    work_mem: usize,
     order: usize,
 }
 
@@ -133,6 +134,7 @@ impl Engine {
                 pages: db.pool.snapshot(None)?,
                 catalog: db.catalog.clone(),
                 capacity: db.pool.stats().capacity,
+                work_mem: db.work_mem,
                 order: db.order,
             };
             state.next = db.catalog.1;
@@ -153,6 +155,7 @@ impl Engine {
                 catalog_dirty: false,
                 order: head.order,
                 writer: 0,
+                work_mem: head.work_mem,
                 branch: Some(Workspace {
                     engine: self.clone(),
                     id: 0,
@@ -198,6 +201,7 @@ impl Engine {
                 pages,
                 catalog: old.catalog.clone(),
                 capacity: old.capacity,
+                work_mem: old.work_mem,
                 order: old.order,
             });
         }
@@ -297,6 +301,7 @@ impl Database {
                     db.catalog = self.catalog.clone();
                 } else {
                     merge(db, &self.catalog, &mut self.pool, ws)?;
+                    db.validate_constraints()?;
                 }
                 db.catalog.1 = db.catalog.1.max(ws.id);
                 db.pool.save_catalog(&db.catalog.bytes()?)?;
@@ -323,6 +328,7 @@ impl Database {
                 pages,
                 catalog: master.catalog.clone(),
                 capacity: head.capacity,
+                work_mem: head.work_mem,
                 order: head.order,
             }));
         }
@@ -339,8 +345,6 @@ fn merge(
     ws: &Workspace,
 ) -> Result<()> {
     for (name, key) in ws.writes.keys() {
-        let src = source.get(name)?;
-        let image = BPlusTree::open(src.root, src.order).get(pool, *key)?;
         let table = master.catalog.get_mut(name)?;
         let mut tree = BPlusTree::open(table.root, table.order);
         if let Some(previous) = tree.get(&mut master.pool, *key)? {
@@ -352,6 +356,13 @@ fn merge(
             );
             table.rows -= 1;
         }
+        table.root = tree.root;
+    }
+    for (name, key) in ws.writes.keys() {
+        let src = source.get(name)?;
+        let image = BPlusTree::open(src.root, src.order).get(pool, *key)?;
+        let table = master.catalog.get_mut(name)?;
+        let mut tree = BPlusTree::open(table.root, table.order);
         if let Some(bytes) = image {
             let row = table.decode(*key, &bytes)?;
             tree.insert(&mut master.pool, *key, bytes)?;
@@ -361,4 +372,25 @@ fn merge(
         table.root = tree.root;
     }
     Ok(())
+}
+
+impl Engine {
+    pub(super) fn vacuum(&self) -> Result<QueryResult> {
+        let mut db = lock(&self.db)?;
+        let outcome = db.guarded(Database::rebuild);
+        let mut state = lock(&self.state)?;
+        state.faulted = db.pool.is_faulted();
+        let (result, pages) = outcome?;
+        state.current += 1;
+        state.schema = state.current;
+        state.next = state.next.max(state.current);
+        state.head = Some(Arc::new(Generation {
+            pages,
+            catalog: db.catalog.clone(),
+            order: db.order,
+            capacity: db.pool.stats().capacity,
+            work_mem: db.work_mem,
+        }));
+        Ok(result)
+    }
 }

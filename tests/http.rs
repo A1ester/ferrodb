@@ -804,3 +804,32 @@ async fn reject_foreign_origins_hosts_and_non_json_writes() -> Result<()> {
     assert_eq!(ok(&router, "/api/status", None).await?["tables"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn constraints_and_vacuum_through_the_sql_endpoint() -> Result<()> {
+    let (_dir, router) = app()?;
+    let state = ok(&router, "/api/status", None).await?;
+    assert_eq!(state["work_mem"], 8 * 1024 * 1024);
+    sql(
+        &router,
+        "CREATE TABLE goods(id INT PRIMARY KEY, label TEXT UNIQUE, qty INT DEFAULT 2 CHECK(qty>0))",
+    )
+    .await?;
+    sql(
+        &router,
+        "INSERT INTO goods (id,label) VALUES (1,'x'),(2,'y')",
+    )
+    .await?;
+    let state = ok(&router, "/api/status", None).await?;
+    assert_eq!(state["tables"][0]["indexes"][0]["unique"], true);
+    let packed = sql(&router, "VACUUM").await?;
+    assert_eq!(packed["plan"], "VACUUM");
+    assert!(packed["rows"][0][1].is_u64());
+    let data = sql(
+        &router,
+        "WITH q AS (SELECT id,qty FROM goods) SELECT id,qty*3 FROM q ORDER BY id LIMIT 1 OFFSET 1",
+    )
+    .await?;
+    assert_eq!(data["rows"], json!([[2, 6]]));
+    Ok(())
+}

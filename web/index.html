@@ -71,6 +71,7 @@
           <button data-sql="group" title="Group customer orders by ID and name with HAVING">GROUP BY</button>
           <button data-sql="index" title="Create a secondary index on the current table">CREATE INDEX</button>
           <button data-sql="analyze" title="Trace an indexed lookup in the sample database">EXPLAIN ANALYZE</button>
+          <button data-sql="cte">WITH</button><button data-sql="constraints">CONSTRAINTS</button><button data-sql="alter">ALTER</button><button data-sql="vacuum">VACUUM</button>
           <button data-sql="create">CREATE TABLE</button><button data-sql="describe">DESCRIBE</button>
           <button data-sql="show">SHOW TABLES</button>
           <button id="analyze" title="Execute the selected SELECT with operator timings (Ctrl+Alt+Enter)"><i data-icon="flow"></i>Analyze</button>
@@ -139,7 +140,7 @@
           <div class="legend"><span class="branch">Internal page</span><span class="leaf">Leaf page</span><span class="links">Next leaf</span><span class="visited" id="visit-count" hidden></span><span class="push"></span><span class="muted">Click to inspect · Drag to pan · Scroll to zoom</span></div>
         </div>
         <div id="buffer" class="view scroll" hidden>
-          <div class="tools"><strong>Buffer Pool Monitor</strong><span class="muted" id="pool-label"></span><span class="push"></span><button id="flush" title="Flush dirty pages to disk"><i data-icon="save"></i>Checkpoint</button></div>
+          <div class="tools"><strong>Buffer Pool Monitor</strong><span class="muted" id="pool-label"></span><span class="push"></span><span class="muted" id="work-mem"></span><button id="compact" disabled title="Pack live pages and shrink the file">Vacuum</button><button id="flush" title="Flush dirty pages to disk"><i data-icon="save"></i>Checkpoint</button></div>
           <div id="counters" class="metrics"></div>
           <div id="frames"></div>
           <div class="legend"><span class="clean">Clean</span><span class="dirty">Dirty</span><span class="free">Free</span><span class="push"></span><span id="frame-info">Click a page to inspect its bytes</span></div>

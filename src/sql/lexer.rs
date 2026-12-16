@@ -1,7 +1,8 @@
 //! SQL lexer. Positions are UTF-8 byte offsets into the original statement.
 use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum Op {
     Eq,
     Ne,
@@ -11,7 +12,7 @@ pub(super) enum Op {
     Ge,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Token {
     Word(String),
     Number(String),
@@ -23,6 +24,11 @@ pub(super) enum Token {
     Dot,
     Comma,
     Semi,
+    Plus,
+    Minus,
+    Slash,
+    Percent,
+    Concat,
 }
 
 pub(super) fn lex(input: &str) -> Result<Vec<(usize, Token)>> {
@@ -84,7 +90,12 @@ pub(super) fn lex(input: &str) -> Result<Vec<(usize, Token)>> {
                 let end = it.peek().map_or(input.len(), |v| v.0);
                 Token::Word(input[start..end].to_owned())
             }
-            '0'..='9' | '-' | '+' | '.' => {
+            '+' => Token::Plus,
+            '-' => Token::Minus,
+            '/' => Token::Slash,
+            '%' => Token::Percent,
+            '|' if it.next_if(|(_, c)| *c == '|').is_some() => Token::Concat,
+            '0'..='9' | '.' => {
                 while it.next_if(|(_, c)| c.is_ascii_digit()).is_some() {}
                 if ch != '.' && it.next_if(|(_, c)| *c == '.').is_some() {
                     while it.next_if(|(_, c)| c.is_ascii_digit()).is_some() {}

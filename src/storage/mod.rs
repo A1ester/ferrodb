@@ -279,6 +279,22 @@ impl BufferPool {
         Ok(())
     }
 
+    //Only the WAL commit installs this shorter logical file. A failed build
+    //can always restore the prior header and reload the previous disk pages.
+    pub(crate) fn reset_layout(&mut self) -> Result<()> {
+        self.healthy()?;
+        ensure!(
+            self.in_transaction() && self.changed.is_empty(),
+            "expected empty rebuild transaction"
+        );
+        self.pager.writer()?;
+        self.frames.fill_with(|| None);
+        self.index.clear();
+        self.pager.header.pages = 1;
+        self.pager.header.free = PageId(0);
+        self.pager.header.catalog = PageId(0);
+        Ok(())
+    }
     pub fn allocate(&mut self) -> Result<PageId> {
         self.writable()?;
         self.healthy()?;
@@ -535,5 +551,40 @@ impl Drop for BufferPool {
             return;
         }
         let _ = self.checkpoint();
+    }
+}
+
+#[cfg(test)]
+mod compact_test {
+    use super::*;
+    #[test]
+    fn redo_shorter_image_before_and_after_physical_truncate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("pack.db");
+        let mut pool = BufferPool::open(&path, 1)?;
+        for _ in 0..10 {
+            pool.allocate()?;
+        }
+        pool.checkpoint()?;
+        let mut original = vec![];
+        for id in 0..pool.header().pages {
+            original.extend(pool.peek(PageId(id))?);
+        }
+        pool.begin()?;
+        pool.reset_layout()?;
+        let id = pool.allocate()?;
+        pool.write(id, [41; PAGE_SIZE])?;
+        pool.commit()?;
+        let wal = std::fs::read(path.with_extension("db.wal"))?;
+        drop(pool);
+        for n in [original.len(), 2 * PAGE_SIZE] {
+            std::fs::write(&path, &original[..n])?;
+            std::fs::write(path.with_extension("db.wal"), &wal)?;
+            let mut recovered = BufferPool::open(&path, 1)?;
+            assert_eq!(recovered.header().pages, 2);
+            assert_eq!(recovered.read(id)?, [41; PAGE_SIZE]);
+            assert_eq!(path.metadata()?.len(), (2 * PAGE_SIZE) as u64);
+        }
+        Ok(())
     }
 }

@@ -2,7 +2,9 @@
 
 FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. The same executor powers all three interfaces.
 
-**v0.4.0** adds snapshot isolation. Studio sessions A and B can query different committed versions of the same primary and secondary trees. In **Transactions / WAL**, watch active views, the oldest snapshot, retained intervals and write conflicts. A changed row has one winning writer. A losing transaction must restart from BEGIN.
+**v0.5.0** adds scalar expressions and subqueries, CTEs, constraints and ALTER TABLE. Large sorts, joins and groups can spill to disk. `VACUUM` repacks live rows and secondary indexes into a shorter file.
+
+**v0.4.0** introduced snapshot isolation. Studio sessions A and B can query different committed versions of the same primary and secondary trees. In **Transactions / WAL**, watch active views, the oldest snapshot, retained intervals and write conflicts. A changed row has one winning writer. A losing transaction must restart from BEGIN.
 
 **v0.3.0** introduced persistent composite secondary indexes, SQL NULL semantics, inner and left joins, and grouped aggregates. Run `EXPLAIN ANALYZE` to see which input builds the hash table, how many rows survive HAVING, and which index pages the engine reads. Primary and secondary changes share the same write-ahead log (WAL) transaction.
 
@@ -28,7 +30,7 @@ HTML, CSS, JavaScript, icons and charts ship inside the binary. The workbench ru
 
 ### Opening an earlier database
 
-Back up a closed, checkpointed v0.3 file before opening it with v0.4. The first committed write upgrades catalog metadata. Older rows remain readable alongside new versioned records. A downgrade requires restoring the backup.
+Back up closed, checkpointed v0.3 and v0.4 files before opening them with v0.5. The first committed write upgrades catalog metadata. Older rows remain readable alongside new versioned records. A downgrade requires restoring the backup.
 
 #### v0.2 files
 
@@ -110,6 +112,7 @@ End SQL with a semicolon. Piped input stops at the first error with a nonzero st
 | `--upgrade-v1 FILE` | off | Write a new v2 copy to `FILE.v2.db` and exit |
 | `--cli` | off | Start the terminal shell |
 | `--db FILE` | `ferrodb.db` beside executable | Use a specific file. Relative arguments start in the current directory |
+| `--work-mem BYTES` | 8388608 | Workspace target per blocking operator, in bytes |
 | `--cache N` | 64 | Allocate 1–65,536 cache frames |
 | `--order N` | 6 | Set the maximum child count for new trees, from 4 to 128 |
 | `--port PORT` | 8080 | Select the first loopback port to try. Zero asks the OS to choose |
@@ -155,13 +158,36 @@ fn main() -> anyhow::Result<()> {
 
 Create one Engine per open file. Route shared operations through its sessions. An explicit transaction starts its snapshot at BEGIN. Conflicting writes abort at commit. Disjoint updates merge without re-evaluating predicates. Snapshot isolation permits write skew across separate keys. Dropping a session discards private writes.
 
+### Expressions and integrity
+
+```sql
+CREATE TABLE teams (id INT PRIMARY KEY, name TEXT UNIQUE);
+CREATE TABLE jobs (id INT PRIMARY KEY, team INT REFERENCES teams(id),
+                   qty INT DEFAULT 2 CHECK(qty >= 0));
+INSERT INTO teams VALUES (1, 'west');
+INSERT INTO jobs(id, team) VALUES (10, 1), (11, 1);
+UPDATE jobs SET qty = qty + 3 WHERE id IN (10, 11);
+WITH q AS (SELECT id, qty FROM jobs WHERE qty BETWEEN 1 AND 8)
+SELECT DISTINCT CASE WHEN qty >= 5 THEN 'ready' ELSE 'wait' END AS stage
+FROM q ORDER BY stage LIMIT 10 OFFSET 0;
+ALTER TABLE jobs ADD COLUMN note TEXT DEFAULT 'queued';
+SELECT id, note || '!' FROM jobs WHERE note LIKE 'q%'
+  AND qty = (SELECT MAX(qty) FROM jobs);
+VACUUM;
+```
+
+Use **Buffer Pool → Vacuum**, `.vacuum` in the shell, or SQL `VACUUM` outside an explicit transaction. The result reports the original and compacted byte lengths. Compression needs temporary space for the read image, new layout and WAL. Run `cargo run --release --example vacuum` to measure a rebuild, or `cargo run --release --example spill` to compare workspace settings.
+
 ## SQL support
 
 | Operation | Supported forms |
 | --- | --- |
 | Schema | `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX name ON table (col, …)`, `DROP INDEX`, `SHOW TABLES`, `DESCRIBE` |
+| Schema changes | `ALTER TABLE … ADD COLUMN`, `DROP COLUMN`, `RENAME COLUMN … TO`, `RENAME TO`, `VACUUM` |
+| Integrity | `UNIQUE`, `CREATE UNIQUE INDEX`, `DEFAULT`, `CHECK` and immediate `FOREIGN KEY` references |
+| Expressions | `+ - * / %`, `\|\|`, `CASE WHEN`, `LIKE`, `IN`, `BETWEEN`, `NOT`, `DISTINCT`, `OFFSET`, scalar subqueries, nonrecursive `WITH` |
 | Types | `INT` (signed 64-bit), `FLOAT` (finite 64-bit), `TEXT` (UTF-8). Optional column `NOT NULL` and exactly one non-null integer primary key |
-| Writes | `INSERT INTO … VALUES` with one or more complete rows, `UPDATE … SET` with literal assignments, `DELETE FROM` |
+| Writes | `INSERT INTO … VALUES` with optional target columns and default values, `UPDATE … SET` with expression assignments, `DELETE FROM` |
 | Reads | `SELECT *`, qualified wildcards and columns, `AS` aliases, `WHERE`, multi-column `ORDER BY … ASC/DESC`, `LIMIT` |
 | Joins | Table aliases, chained `[INNER] JOIN` and `LEFT [OUTER] JOIN` with `ON`. Equality keys use hashing. Other joins use nested loops |
 | Groups | `GROUP BY` one or more columns, `HAVING`, `COUNT(*)`, `COUNT(col)`, `SUM`, `AVG`, `MIN`, `MAX`. HAVING and ORDER BY accept aggregate expressions and projection aliases |
@@ -200,7 +226,7 @@ The planner compares `SEQ_SCAN`, `INDEX_SCAN` and `SECONDARY_INDEX_SCAN` using t
 - A write transaction appends changed pages once and syncs its commit record. Checkpoints run automatically at 8 MiB of WAL or 1,024 distinct committed dirty pages. Checkpoint and close the database before copying it. During recovery keep `FILE.wal` with its matching `FILE`.
 - A rollback or publication failure fences the database. Stop the process, preserve both files, resolve the I/O error and reopen. Check committed state before retrying an uncertain commit. A damaged header or complete WAL frame stops recovery. [Recovery details](docs/architecture.md) describe the failure boundaries.
 - Studio binds only to loopback and checks browser origins. Local programs can access the service without credentials. Use it on a trusted machine. The HTTP request limit is 2 MiB.
-- Rows can occupy up to 16 MiB. Joins, groups, multi-column sorts and returned results use memory outside the page cache. Index builds are synchronous. Concurrent DDL conflicts conservatively with intervening writes. There is no subquery support or cost-based join reordering in this release.
+- Rows can occupy up to 16 MiB. Set `--work-mem` or `Database::set_work_mem` to control intermediate work outside the page cache. The result arrays, individual decoded rows and I/O buffers use additional memory. Studio reports spill file counts and bytes written. Index builds are synchronous. Concurrent DDL conflicts conservatively with intervening writes. Recursive CTEs, cascading referential actions and cost-based join reordering are outside this release.
 
 ## Performance
 

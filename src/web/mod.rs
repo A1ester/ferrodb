@@ -338,7 +338,7 @@ async fn status(State(app): State<App>, headers: HeaderMap) -> ApiResult {
         Ok(json!({
             "path":path.to_string_lossy(), "display_path": display_path(&path),
             "size":u64::from(db.pool.header().pages)*PAGE_SIZE as u64,
-            "order":order,"tables":db.schema()
+            "order":order,"work_mem":db.work_mem(),"tables":db.schema()
         }))
     })
     .await

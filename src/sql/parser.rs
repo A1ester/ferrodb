@@ -1,10 +1,11 @@
 //! Recursive descent parser. Boolean precedence is parentheses, NOT, AND, then OR.
+use std::iter::Cloned;
 use std::iter::Peekable;
-use std::vec::IntoIter;
+use std::slice::Iter;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use super::catalog::{Column, Kind, Scalar};
+use super::catalog::{Column, Scalar};
 use super::lexer::{lex, Op, Token};
 
 #[derive(Debug, Clone)]
@@ -152,6 +153,9 @@ impl Expr<String> {
 #[derive(Debug)]
 pub(super) enum Statement {
     Begin,
+    Vacuum,
+    Ddl(Box<super::ddl::Command>),
+    Extended(Box<super::expr::Command>),
     Commit,
     Rollback,
     Checkpoint,
@@ -169,37 +173,65 @@ pub(super) enum Statement {
 
 impl Statement {
     pub fn writes(&self) -> bool {
-        matches!(
-            self,
-            Self::Create(..)
-                | Self::Drop(_)
-                | Self::CreateIndex(..)
-                | Self::DropIndex(_)
-                | Self::Insert(..)
-                | Self::Update(..)
-                | Self::Delete(..)
-        )
+        matches!(self,Self::Extended(command) if command.writes())
+            || matches!(
+                self,
+                Self::Ddl(..)
+                    | Self::Create(..)
+                    | Self::Drop(_)
+                    | Self::CreateIndex(..)
+                    | Self::DropIndex(_)
+                    | Self::Insert(..)
+                    | Self::Update(..)
+                    | Self::Delete(..)
+            )
     }
 }
 
 pub(super) fn parse(input: &str) -> Result<Vec<Statement>> {
-    let mut parser = Parser {
-        tokens: lex(input)?.into_iter().peekable(),
-        end: input.len(),
-    };
     let mut statements = Vec::new();
-    while parser.tokens.peek().is_some() {
-        if parser.consume(&Token::Semi) {
+    let tokens = lex(input)?;
+    for chunk in tokens
+        .split(|(_, token)| *token == Token::Semi)
+        .filter(|part| !part.is_empty())
+    {
+        let is = |i: usize, name: &str| matches!(chunk.get(i),Some((_,Token::Word(s))) if s.eq_ignore_ascii_case(name));
+        if is(0, "ALTER") || is(0, "INSERT") || (is(0, "CREATE") && !is(1, "INDEX")) {
+            statements.push(super::ddl::parse(
+                chunk.iter().map(|(_, t)| t.clone()).collect(),
+            )?);
             continue;
         }
-        let statement = parser
-            .statement()
-            .map_err(|error| anyhow::anyhow!("{error} at byte {}", parser.position()))?;
-        ensure!(
-            parser.tokens.peek().is_none() || parser.consume(&Token::Semi),
-            "expected ';' at byte {}",
-            parser.position()
-        );
+        let mut parser = Parser {
+            tokens: chunk.iter().cloned().peekable(),
+            end: input.len(),
+        };
+        //Keep compact statements on the original bound-plan path. Only
+        //reparse statements that use the richer expression grammar.
+        let simple = parser.statement().and_then(|stmt| {
+            if let Statement::Select(q) = &stmt {
+                ensure!(
+                    !q.columns.iter().any(|s| s.eq_ignore_ascii_case("NULL")),
+                    "literal projection"
+                );
+            }
+            ensure!(parser.tokens.peek().is_none(), "unexpected token");
+            Ok(stmt)
+        });
+        let statement = match simple {
+            Ok(stmt) => stmt,
+            Err(_)
+                if is(0, "SELECT")
+                    || is(0, "EXPLAIN")
+                    || is(0, "UPDATE")
+                    || is(0, "DELETE")
+                    || is(0, "WITH") =>
+            {
+                let tokens = chunk.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+                super::expr::parse(&tokens)?
+            }
+            Err(err) => bail!("{err} at byte {}", parser.position()),
+        };
         statements.push(statement);
     }
     ensure!(!statements.is_empty(), "expected a SQL statement");
@@ -211,12 +243,12 @@ enum Operand {
     Literal(Scalar),
 }
 
-struct Parser {
-    tokens: Peekable<IntoIter<(usize, Token)>>,
+struct Parser<'a> {
+    tokens: Peekable<Cloned<Iter<'a, (usize, Token)>>>,
     end: usize,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn position(&mut self) -> usize {
         self.tokens.peek().map_or(self.end, |v| v.0)
     }
@@ -262,7 +294,20 @@ impl Parser {
     }
 
     fn literal(&mut self) -> Result<Scalar> {
-        match self.next()? {
+        let token = self.next()?;
+        let token = if matches!(token, Token::Minus | Token::Plus) {
+            let Token::Number(s) = self.next()? else {
+                bail!("expected number")
+            };
+            Token::Number(if token == Token::Minus {
+                format!("-{s}")
+            } else {
+                s
+            })
+        } else {
+            token
+        };
+        match token {
             Token::Number(n) if n.contains(['.', 'e', 'E']) => {
                 let v = n.parse::<f64>().context("invalid FLOAT literal")?;
                 ensure!(v.is_finite(), "FLOAT must be finite");
@@ -273,36 +318,6 @@ impl Parser {
             Token::Word(w) if w.eq_ignore_ascii_case("NULL") => Ok(Scalar::Null),
             _ => bail!("expected NULL, a number or a single-quoted string"),
         }
-    }
-
-    fn column(&mut self) -> Result<Column> {
-        let name = self.ident()?;
-        let kind = match self.ident()?.to_ascii_uppercase().as_str() {
-            "INT" => Kind::Int,
-            "FLOAT" => Kind::Float,
-            "TEXT" => Kind::Text,
-            other => bail!("unsupported column type {other}"),
-        };
-        let (mut primary, mut not_null) = (false, false);
-        loop {
-            if self.keyword("PRIMARY") {
-                ensure!(!primary, "duplicate PRIMARY KEY");
-                self.expect("KEY")?;
-                primary = true;
-            } else if self.keyword("NOT") {
-                ensure!(!not_null, "duplicate NOT NULL");
-                self.expect("NULL")?;
-                not_null = true;
-            } else {
-                break;
-            }
-        }
-        Ok(Column {
-            name,
-            kind,
-            primary,
-            not_null: primary || not_null,
-        })
     }
 
     fn statement(&mut self) -> Result<Statement> {
@@ -329,29 +344,10 @@ impl Parser {
                 Ok(Statement::CreateIndex(index, table, columns))
             }
             "DROP" if self.keyword("INDEX") => Ok(Statement::DropIndex(self.ident()?)),
-            "CREATE" => {
-                self.expect("TABLE")?;
-                let table = self.ident()?;
-                self.require(Token::Left)?;
-                let columns = self.list(Self::column)?;
-                self.require(Token::Right)?;
-                Ok(Statement::Create(table, columns))
-            }
+            "VACUUM" => Ok(Statement::Vacuum),
             "DROP" => {
                 self.expect("TABLE")?;
                 Ok(Statement::Drop(self.ident()?))
-            }
-            "INSERT" => {
-                self.expect("INTO")?;
-                let table = self.ident()?;
-                self.expect("VALUES")?;
-                let rows = self.list(|p| {
-                    p.require(Token::Left)?;
-                    let values = p.list(Self::literal)?;
-                    p.require(Token::Right)?;
-                    Ok(values)
-                })?;
-                Ok(Statement::Insert(table, rows))
             }
             "SELECT" => self.select(SelectMode::Query),
             "EXPLAIN" => {

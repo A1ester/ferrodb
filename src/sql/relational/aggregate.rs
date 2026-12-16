@@ -6,6 +6,9 @@ use anyhow::{bail, ensure, Result};
 
 use crate::btree::key;
 use crate::sql::catalog::{Column, Kind, Row, Scalar};
+use crate::sql::spill::{fanout, sort, Rows};
+use crate::sql::QueryResult;
+use std::mem::size_of;
 
 use super::bind::Scope;
 
@@ -99,21 +102,72 @@ impl Aggregate {
         )
     }
 
-    pub fn run(&self, input: Vec<Row>) -> Result<Vec<Row>> {
+    fn values(&self, row: &Row) -> Row {
+        self.keys.iter().map(|&i| row[i].clone()).collect()
+    }
+
+    fn charge(&self, input: &Rows) -> usize {
+        //Upper bound for distinct groups plus copied keys, hash buckets and
+        //potentially repeated MIN/MAX text fields.
+        let extrema = self
+            .calls
+            .iter()
+            .filter(|call| matches!(call.function, Function::Min | Function::Max))
+            .count();
+        input.weight.saturating_mul(2 + extrema).saturating_add(
+            input
+                .count
+                .saturating_mul(self.calls.len() * size_of::<State>()),
+        )
+    }
+
+    pub fn run(&self, input: Rows, budget: usize, stats: &mut QueryResult) -> Result<Rows> {
+        let mut out = Rows::default();
+        let cap = budget / 2;
+        let parts = if self.keys.is_empty() {
+            1
+        } else {
+            fanout(self.charge(&input), cap)
+        };
+        if parts == 1 {
+            self.hash(input, &mut out, cap, stats)?;
+        } else {
+            let partitions =
+                input.partition(parts, |r| Some(key::encode(&self.values(r))), stats)?;
+            for rows in partitions {
+                if self.charge(&rows) <= cap {
+                    self.hash(rows, &mut out, cap, stats)?;
+                } else {
+                    self.ordered(rows, &mut out, cap, stats)?;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn finish(&self, mut keys: Row, states: Vec<State>) -> Result<Row> {
+        for (state, call) in states.into_iter().zip(&self.calls) {
+            keys.push(state.finish(call.function)?);
+        }
+        Ok(keys)
+    }
+
+    fn hash(&self, input: Rows, out: &mut Rows, cap: usize, stats: &mut QueryResult) -> Result<()> {
         let mut slots: HashMap<Vec<u8>, usize> = HashMap::new();
         let mut groups = Vec::new();
-        let make_group = |key: Row| (key, vec![State::default(); self.calls.len()]);
-        //SQL needs one global group even when its input is empty.
+        let group = |key: Row| (key, vec![State::default(); self.calls.len()]);
+        //One global group exists even for zero input rows.
         if self.keys.is_empty() {
-            groups.push(make_group(Vec::new()));
+            groups.push(group(Vec::new()));
         }
-        for row in input {
+        for item in input.stream()? {
+            let row = item?;
             let slot = if self.keys.is_empty() {
                 0
             } else {
-                let values: Row = self.keys.iter().map(|&i| row[i].clone()).collect();
+                let values = self.values(&row);
                 *slots.entry(key::encode(&values)).or_insert_with(|| {
-                    groups.push(make_group(values));
+                    groups.push(group(values));
                     groups.len() - 1
                 })
             };
@@ -121,18 +175,44 @@ impl Aggregate {
                 state.update(call, &row)?;
             }
         }
-        groups
-            .into_iter()
-            .map(|(mut keys, states)| {
-                for (state, call) in states.into_iter().zip(&self.calls) {
-                    keys.push(state.finish(call.function)?);
+        drop(slots);
+        for (keys, states) in groups {
+            out.push(self.finish(keys, states)?, cap / 4, stats)?;
+        }
+        Ok(())
+    }
+
+    //Oversized or skewed partitions use stable external ordering. Only the
+    //current group remains in memory, even when every row shares a key.
+    fn ordered(
+        &self,
+        input: Rows,
+        out: &mut Rows,
+        cap: usize,
+        stats: &mut QueryResult,
+    ) -> Result<()> {
+        let order = self.keys.iter().map(|&i| (i, false)).collect::<Vec<_>>();
+        let mut previous = None;
+        let mut states = vec![State::default(); self.calls.len()];
+        for item in sort(input.stream()?, &order, None, cap, stats)? {
+            let row = item?;
+            let keys = self.values(&row);
+            if previous.as_ref() != Some(&keys) {
+                if let Some(old) = previous.replace(keys) {
+                    out.push(self.finish(old, states)?, cap / 4, stats)?;
+                    states = vec![State::default(); self.calls.len()];
                 }
-                Ok(keys)
-            })
-            .collect()
+            }
+            for (state, call) in states.iter_mut().zip(&self.calls) {
+                state.update(call, &row)?;
+            }
+        }
+        if let Some(keys) = previous {
+            out.push(self.finish(keys, states)?, cap / 4, stats)?;
+        }
+        Ok(())
     }
 }
-
 #[derive(Default, Clone)]
 struct State {
     count: i64,

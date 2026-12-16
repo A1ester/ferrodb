@@ -4,6 +4,7 @@
 //! leaves own row payloads. The caller persists the root ID after mutation.
 
 mod balance;
+pub(crate) mod bulk;
 mod cursor;
 pub mod key;
 mod page;

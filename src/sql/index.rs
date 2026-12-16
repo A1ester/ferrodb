@@ -8,6 +8,32 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 impl Index {
+    fn insert(
+        &self,
+        tree: &mut SecondaryTree,
+        pool: &mut BufferPool,
+        row: &Row,
+        pk: usize,
+        unique: bool,
+    ) -> Result<()> {
+        //NULLs are distinct for uniqueness, including partial-NULL tuples.
+        let fields = self
+            .columns
+            .iter()
+            .map(|&i| row[i].clone())
+            .collect::<Vec<_>>();
+        let mut bytes = key::encode(&fields);
+        if unique && !fields.contains(&super::Scalar::Null) {
+            let high = key::successor(&bytes);
+            ensure!(
+                tree.scan(pool, &bytes, high.as_deref(), 1)?.is_empty(),
+                "UNIQUE constraint failed: {}",
+                self.name
+            );
+        }
+        bytes.extend(key::encode(std::slice::from_ref(&row[pk])));
+        tree.insert(pool, bytes)
+    }
     fn tuple(&self, row: &Row, pk: usize) -> Vec<u8> {
         let fields: Vec<_> = self
             .columns
@@ -26,6 +52,9 @@ impl Table {
         old: Option<&Row>,
         new: Option<&Row>,
     ) -> Result<()> {
+        if let Some(row) = new {
+            self.check_predicates(row)?;
+        }
         for index in &mut self.indexes {
             if let (Some(a), Some(b)) = (old, new) {
                 if a[self.key] == b[self.key] && index.columns.iter().all(|&i| a[i] == b[i]) {
@@ -37,7 +66,15 @@ impl Table {
                 tree.delete(pool, &index.tuple(row, self.key))?;
             }
             if let Some(row) = new {
-                tree.insert(pool, index.tuple(row, self.key))?;
+                index.insert(
+                    &mut tree,
+                    pool,
+                    row,
+                    self.key,
+                    self.rules
+                        .unique
+                        .contains_key(&index.name.to_ascii_lowercase()),
+                )?;
             }
             index.root = tree.root;
         }
@@ -61,6 +98,15 @@ impl Database {
         name: String,
         table: String,
         names: Vec<String>,
+    ) -> Result<QueryResult> {
+        self.build_index(name, table, names, None)
+    }
+    pub(super) fn build_index(
+        &mut self,
+        name: String,
+        table: String,
+        names: Vec<String>,
+        unique: Option<bool>,
     ) -> Result<QueryResult> {
         ensure!(!name.eq_ignore_ascii_case("primary"), "PRIMARY is reserved");
         ensure!(
@@ -97,9 +143,8 @@ impl Database {
             let mut buffered = 0;
             for item in primary.cursor(&mut self.pool, Some(start), None).take(256) {
                 let (pk, data) = item?;
-                let tuple = index.tuple(&table.decode(pk, &data)?, table.key);
-                buffered += tuple.len();
-                batch.push(tuple);
+                buffered += data.len();
+                batch.push(table.decode(pk, &data)?);
                 next = pk.checked_add(1);
                 if buffered >= 1 << 20 {
                     break;
@@ -107,7 +152,13 @@ impl Database {
             }
             result.scanned_rows += batch.len();
             for entry in batch {
-                tree.insert(&mut self.pool, entry)?;
+                index.insert(
+                    &mut tree,
+                    &mut self.pool,
+                    &entry,
+                    table.key,
+                    unique.is_some(),
+                )?;
             }
         }
         ensure!(
@@ -115,6 +166,12 @@ impl Database {
             "catalog cardinality mismatch"
         );
         index.root = tree.root;
+        if let Some(protected) = unique {
+            table
+                .rules
+                .unique
+                .insert(index.name.to_ascii_lowercase(), protected);
+        }
         table.indexes.push(index);
         Ok(result)
     }
@@ -126,6 +183,12 @@ impl Database {
                 .iter()
                 .position(|i| i.name.eq_ignore_ascii_case(name))
             {
+                let folded = name.to_ascii_lowercase();
+                ensure!(
+                    table.rules.unique.get(&folded) != Some(&true),
+                    "index {name} enforces a UNIQUE constraint"
+                );
+                table.rules.unique.remove(&folded);
                 let index = table.indexes.remove(pos);
                 SecondaryTree::open(index.root, table.order).destroy(&mut self.pool)?;
                 return Ok(QueryResult::new("DROP_INDEX", Some(&table.name)));

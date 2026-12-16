@@ -1,5 +1,8 @@
 //! An equality conjunct selects candidate pairs. ON still decides every
 //! match, including whether a preserved row needs a null-extended partner.
+use crate::sql::spill::{fanout, weight, Rows};
+use crate::sql::QueryResult;
+use anyhow::Result;
 use std::collections::HashMap;
 
 use crate::btree::key;
@@ -94,58 +97,128 @@ impl Join {
         Some(key::encode(&values))
     }
 
-    pub fn run(&self, left: &[Row], right: &[Row]) -> Vec<Row> {
-        //Per-left-row buckets keep output in input order regardless of which
-        //side was smaller, and account for residual predicates before padding.
-        let mut hits = vec![Vec::new(); left.len()];
-        let mut pair = |l: usize, r: usize| {
-            let joined: Row = left[l].iter().chain(&right[r]).cloned().collect();
-            if self.predicate.matches(&joined) {
-                hits[l].push(joined);
-            }
-        };
-        if self.keys.is_empty() {
-            for i in 0..left.len() {
-                for j in 0..right.len() {
-                    pair(i, j);
-                }
-            }
+    pub fn run(
+        &self,
+        left: Rows,
+        right: Rows,
+        budget: usize,
+        stats: &mut QueryResult,
+    ) -> Result<Rows> {
+        let mut out = Rows::default();
+        let cap = budget / 4;
+        let parts = if self.keys.is_empty() {
+            1
         } else {
-            let build_left = left.len() < right.len();
-            let (build, probe) = if build_left {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
-            for (i, row) in build.iter().enumerate() {
-                if let Some(key) = self.hash_key(row, build_left) {
-                    buckets.entry(key).or_default().push(i);
+            fanout(left.weight.min(right.weight), cap)
+        };
+        if parts == 1 {
+            self.partition(left, right, cap, &mut out, stats)?;
+        } else {
+            //Grace hash join. The same hash on either input directs every
+            //possible match into one pair of bounded-fanout partitions.
+            let l = left.partition(parts, |row| self.hash_key(row, true), stats)?;
+            let r = right.partition(parts, |row| self.hash_key(row, false), stats)?;
+            for (a, b) in l.into_iter().zip(r) {
+                self.partition(a, b, cap, &mut out, stats)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn partition(
+        &self,
+        left: Rows,
+        right: Rows,
+        cap: usize,
+        out: &mut Rows,
+        stats: &mut QueryResult,
+    ) -> Result<()> {
+        if left.count == 0 || (right.count == 0 && !self.outer) {
+            return Ok(());
+        }
+        //If neither side fits, tile the preserved side and stream the other
+        //partition for each block. A single hot key cannot recurse forever.
+        //Right builds are possible only when the entire right side fits.
+        let build_left = right.weight > cap || (left.count < right.count && left.weight <= cap);
+        let (build, mut probe) = if build_left {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut source = build.stream()?;
+        loop {
+            let mut block = Vec::new();
+            let mut bytes = 0usize;
+            for row in source.by_ref() {
+                let row = row?;
+                bytes = bytes.saturating_add(weight(&row));
+                block.push(row);
+                if build_left && bytes >= cap {
+                    break;
                 }
             }
-            for (i, row) in probe.iter().enumerate() {
-                if let Some(key) = self.hash_key(row, !build_left) {
-                    if let Some(indices) = buckets.get(&key) {
-                        for &j in indices {
-                            if build_left {
-                                pair(j, i);
-                            } else {
-                                pair(i, j);
-                            }
-                        }
+            if block.is_empty() && build_left {
+                break;
+            }
+            let mut buckets: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+            if !self.keys.is_empty() {
+                for (i, row) in block.iter().enumerate() {
+                    if let Some(key) = self.hash_key(row, build_left) {
+                        buckets.entry(key).or_default().push(i);
+                    }
+                }
+            }
+            let mut hits = vec![false; block.len()];
+            let mut emit = |row: Row| out.push(row, cap / 2, stats);
+            let extend = |left: &Row| {
+                let mut padded = left.clone();
+                padded.resize(padded.len() + self.right_width, Scalar::Null);
+                padded
+            };
+            probe.visit(|row| {
+                let mut matched = false;
+                let mut test = |i: usize| -> Result<()> {
+                    let (l, r) = if build_left {
+                        (&block[i], row)
+                    } else {
+                        (row, &block[i])
+                    };
+                    let joined: Row = l.iter().chain(r).cloned().collect();
+                    if self.predicate.matches(&joined) {
+                        emit(joined)?;
+                        hits[i] = true;
+                        matched = true;
+                    }
+                    Ok(())
+                };
+                if self.keys.is_empty() {
+                    for i in 0..block.len() {
+                        test(i)?;
+                    }
+                } else if let Some(indices) = self
+                    .hash_key(row, !build_left)
+                    .and_then(|k| buckets.get(&k))
+                {
+                    for &i in indices {
+                        test(i)?;
+                    }
+                }
+                if self.outer && !build_left && !matched {
+                    emit(extend(row))?;
+                }
+                Ok(())
+            })?;
+            if !build_left {
+                break;
+            }
+            if self.outer {
+                for (row, hit) in block.iter().zip(hits) {
+                    if !hit {
+                        emit(extend(row))?;
                     }
                 }
             }
         }
-        if self.outer {
-            for (matches, row) in hits.iter_mut().zip(left) {
-                if matches.is_empty() {
-                    let mut extended = row.clone();
-                    extended.resize(row.len() + self.right_width, Scalar::Null);
-                    matches.push(extended);
-                }
-            }
-        }
-        hits.into_iter().flatten().collect()
+        Ok(())
     }
 }

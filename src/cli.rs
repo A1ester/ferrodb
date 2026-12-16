@@ -11,6 +11,7 @@ Finish SQL with a semicolon. Strings escape apostrophes with ''.
 .tables          List tables and row counts
 .schema TABLE    Describe a table
 .checkpoint      Flush pending pages
+.vacuum          Compact tables and indexes
 .help            Show this help
 .quit, .exit     Close the shell";
 
@@ -82,6 +83,7 @@ fn read_commands(
                 {
                     submit(db, output, &format!("DESCRIBE {name}"), interactive)?
                 }
+                [".vacuum"] => submit(db, output, "VACUUM", interactive)?,
                 [".checkpoint"] => match db.checkpoint() {
                     Ok(()) => writeln!(output, "Checkpoint complete")?,
                     Err(e) if interactive => writeln!(output, "Error: {e}")?,

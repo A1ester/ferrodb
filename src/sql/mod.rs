@@ -5,10 +5,14 @@
 //! intact. A checkpoint transfers durable changes to the main file.
 
 mod catalog;
+mod ddl;
 mod executor;
+mod expr;
 mod index;
 mod lexer;
 mod mvcc;
+mod spill;
+mod vacuum;
 pub use mvcc::{Engine, Session};
 mod parser;
 mod plan;
@@ -56,6 +60,8 @@ pub struct QueryResult {
     pub elapsed_ms: f64,
     pub plan: String,
     pub scanned_rows: usize,
+    pub spill_bytes: u64,
+    pub spill_files: usize,
     pub page_reads: u64,
     pub estimated_cost: f64,
     pub table: Option<String>,
@@ -80,6 +86,7 @@ pub struct Database {
     order: usize,
     branch: Option<mvcc::Workspace>,
     writer: u64,
+    work_mem: usize,
 }
 
 impl Database {
@@ -99,7 +106,18 @@ impl Database {
             order,
             branch: None,
             writer: 0,
+            work_mem: 8 * 1024 * 1024,
         })
+    }
+
+    ///Per-operator workspace in bytes. Final client output is separate.
+    pub fn set_work_mem(&mut self, bytes: usize) -> Result<()> {
+        ensure!(bytes > 0, "work memory must be positive");
+        self.work_mem = bytes;
+        Ok(())
+    }
+    pub fn work_mem(&self) -> usize {
+        self.work_mem
     }
 
     pub fn schema(&self) -> Json {
@@ -108,7 +126,9 @@ impl Database {
                 .0
                 .values()
                 .map(|table| json!({"name":table.name,"rows":table.rows,"order":table.order,"columns":table.columns,
-                    "indexes": table.indexes.iter().map(|idx|json!({"name":idx.name,"root":idx.root.0,
+                    "defaults":table.rules.defaults.iter().map(|(name,v)|(name.clone(),v.to_json())).collect::<serde_json::Map<_,_>>(),
+                    "foreign_keys":table.rules.foreign,"checks":table.rules.checks.len(),
+                    "indexes": table.indexes.iter().map(|idx|json!({"name":idx.name,"root":idx.root.0,"unique":table.unique(&idx.name),
                         "columns":idx.columns.iter().map(|&i| &table.columns[i].name).collect::<Vec<_>>()})).collect::<Vec<_>>() }))
                 .collect(),
         )
@@ -215,17 +235,23 @@ impl Database {
         if implicit {
             self.begin()?;
         }
-        if writing
-            && !matches!(
-                statement,
-                Statement::Insert(..) | Statement::Update(..) | Statement::Delete(..)
-            )
-        {
+        let changes_schema = match &statement {
+            Statement::Ddl(c) => c.schema_change(),
+            Statement::Insert(..)
+            | Statement::Delete(..)
+            | Statement::Update(..)
+            | Statement::Extended(..) => false,
+            _ => writing,
+        };
+        if changes_schema {
             if let Some(ws) = &mut self.branch {
                 ws.ddl = true;
             }
         }
         let result = self.evaluate(statement)?;
+        if writing {
+            self.validate_constraints()?;
+        }
         self.catalog_dirty |= writing;
         if implicit {
             self.commit()?;

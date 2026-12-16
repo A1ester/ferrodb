@@ -224,6 +224,9 @@ impl Wal {
                 .context("commit outcome unknown: reopen to recover")?;
             return Err(e);
         }
+        if header.pages < self.base.pages {
+            self.committed.retain(|k, _| k.0 < header.pages);
+        }
         self.committed.extend(std::mem::take(&mut self.staging));
         Ok(())
     }
@@ -332,12 +335,18 @@ impl Wal {
                     result.free = PageId(word(bytes, 8));
                     result.validate()?;
                     ensure!(
-                        old <= result.pages
-                            && (result.pages - old) as usize <= staged.len()
-                            && (old..result.pages).all(|i| staged.contains_key(&PageId(i)))
-                            && staged.keys().all(|k| k.0 < result.pages),
+                        (if result.pages < old {
+                            //A shrinking transaction must replace every surviving page.
+                            result.free.0 == 0 && staged.len() == (result.pages - 1) as usize
+                        } else {
+                            (result.pages - old) as usize <= staged.len()
+                                && (old..result.pages).all(|i| staged.contains_key(&PageId(i)))
+                        }) && staged.keys().all(|k| k.0 < result.pages),
                         "invalid WAL page coverage"
                     );
+                    if result.pages < old {
+                        pages.clear();
+                    }
                     pages.extend(std::mem::take(&mut staged));
                 }
                 Kind::Rollback => {
@@ -356,8 +365,8 @@ impl Wal {
         let (next, pages) = self.scan()?;
         let size = db.metadata()?.len();
         ensure!(
-            (u64::from(self.base.pages) * PAGE_SIZE as u64
-                ..=u64::from(next.pages) * PAGE_SIZE as u64)
+            (u64::from(self.base.pages.min(next.pages)) * PAGE_SIZE as u64
+                ..=u64::from(self.base.pages.max(next.pages)) * PAGE_SIZE as u64)
                 .contains(&size),
             "invalid recovery file length"
         );
@@ -369,6 +378,11 @@ impl Wal {
             for (id, &loc) in &pages {
                 db.seek(SeekFrom::Start(id.offset()))?;
                 db.write_all(&read_image(&mut self.file, loc)?)?;
+            }
+            //After a power interruption the still-durable WAL covers the
+            //entire shorter image, even when the header has not caught up.
+            if next.pages < self.base.pages {
+                db.set_len(u64::from(next.pages) * PAGE_SIZE as u64)?;
             }
             db.sync_data()?;
             db.rewind()?;

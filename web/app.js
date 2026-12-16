@@ -200,7 +200,7 @@ function connection(online) {
 }
 
 //The textarea handles selection, IME and accessibility. The layer beneath it only paints tokens.
-const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|INDEX|SHOW|DESCRIBE|EXPLAIN|ANALYZE|BEGIN|TRANSACTION|COMMIT|ROLLBACK|CHECKPOINT|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|NOT|IS|NULL|AS|INNER|LEFT|OUTER|JOIN|ON|GROUP|HAVING|COUNT|SUM|AVG|MIN|MAX|ORDER|BY|ASC|DESC|LIMIT|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
+const token = /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|\b(?:CREATE|DROP|TABLES?|INDEX|SHOW|DESCRIBE|EXPLAIN|ANALYZE|BEGIN|TRANSACTION|COMMIT|ROLLBACK|CHECKPOINT|INT|PRIMARY|KEY|TEXT|FLOAT|INSERT|INTO|VALUES|SELECT|FROM|WHERE|AND|OR|NOT|IS|NULL|AS|INNER|LEFT|OUTER|JOIN|ON|GROUP|HAVING|COUNT|SUM|AVG|MIN|MAX|ORDER|BY|ASC|DESC|LIMIT|OFFSET|DISTINCT|WITH|CASE|WHEN|THEN|ELSE|END|LIKE|IN|BETWEEN|ALTER|ADD|COLUMN|RENAME|TO|DEFAULT|UNIQUE|CHECK|FOREIGN|REFERENCES|VACUUM|UPDATE|SET|DELETE)\b|\b\d+(?:\.\d+)?\b/gi;
 let line = 0;
 function position() {
   const before = sql.value.slice(0, sql.selectionDirection === 'backward' ? sql.selectionStart : sql.selectionEnd);
@@ -319,6 +319,10 @@ async function useTemplate(kind) {
   }
   const values = table?.columns.map(col => String(col.kind).toUpperCase() === 'TEXT' ? "'text'" : col.primary ? key : 0);
   const templates = {
+    cte: "WITH paid AS (SELECT customer_id, amount FROM orders WHERE status = 'Paid')\nSELECT DISTINCT customer_id, CASE WHEN amount >= 100 THEN 'Large' ELSE 'Small' END AS size\nFROM paid ORDER BY customer_id, size LIMIT 20 OFFSET 0;",
+    constraints: "CREATE TABLE invoices (id INT PRIMARY KEY, ref TEXT UNIQUE, amount FLOAT DEFAULT 0 CHECK (amount >= 0), customer_id INT REFERENCES customers(id));",
+    alter: "ALTER TABLE " + (table?.name || "items") + " ADD COLUMN notes TEXT DEFAULT '';",
+    vacuum: 'VACUUM;',
     select: table ? previewSql(table.name) : 'SELECT * FROM items LIMIT 100;',
     join: 'SELECT o.id, c.name, o.amount, o.status\nFROM orders o\nINNER JOIN customers c ON c.id = o.customer_id\nORDER BY o.id;',
     group: 'SELECT c.id, c.name, COUNT(o.id) AS orders, SUM(o.amount) AS revenue\nFROM customers c LEFT JOIN orders o ON c.id = o.customer_id\nGROUP BY c.id, c.name\nHAVING COUNT(o.id) >= 1\nORDER BY revenue DESC, c.id;',
@@ -405,7 +409,7 @@ function indexList(table) {
       if (mobile.matches) document.body.classList.add('collapsed');
       tab('tree');
     }, 'index-entry');
-    const name = index.name || 'PRIMARY';
+    const name = index.name ? (index.unique ? 'UNIQUE · ' : '') + index.name : 'PRIMARY';
     const columns = '(' + index.columns.join(', ') + ')';
     const text = element('span', '', name);
     text.append(element('small', '', columns));
@@ -451,9 +455,17 @@ function drawTables() {
     for (const {name, kind, primary, not_null} of table.columns) {
       const entry = element('div', 'column-row');
       entry.title = name + ' ' + kind + (primary ? ' PRIMARY KEY' : not_null ? ' NOT NULL' : ' NULL');
+      const def = table.defaults?.[name.toLowerCase()];
+      if (def !== undefined) entry.title += ' DEFAULT ' + JSON.stringify(def);
+      for (const key of table.foreign_keys || []) {
+        if (key.columns.some(n => n.toLowerCase() === name.toLowerCase())) {
+          entry.title += ' REFERENCES ' + key.parent + ' (' + key.targets.join(', ') + ')';
+        }
+      }
       entry.append(icon(primary ? 'key' : 'column'), element('span', '', name), element('span', 'kind', kind + (!primary && not_null ? ' NN' : '')));
       columns.append(entry);
     }
+    if (table.checks) columns.append(element('div','column-row', plural(table.checks,'CHECK constraint')));
     columns.append(indexList(table));
     list.append(columns);
   }
@@ -477,6 +489,7 @@ async function status(preferred, refreshTree = true) {
   $('path').title = info.path;
   $('file-size').textContent = info.size >= 1048576 ? number(info.size / 1048576) + ' MiB' : number(info.size / 1024) + ' KiB';
   defaultOrder = info.order;
+  $('work-mem').textContent = 'Workspace ' + number(info.work_mem / 1024) + ' KiB';
   $('dbname').textContent = filename;
   document.title = filename + ' · FerroDB';
   const first = dbPath !== info.path;
@@ -623,7 +636,8 @@ function chooseResult(index, saved) {
   $('stats').replaceChildren(
     badge(result.plan), element('span', '', micros(result.elapsed_ms === undefined ? result.elapsed_us : result.elapsed_ms * 1000)),
     element('span', '', result.kind === 'explain' ? 'Plan only' : plural(count ?? result.rows.length, 'row')), element('span', '', number(result.affected) + ' affected'),
-    element('span', '', number(result.scanned_rows) + ' scanned'), element('span', '', plural(result.page_reads, 'page read'))
+    element('span', '', number(result.scanned_rows) + ' scanned'), element('span', '', plural(result.page_reads, 'page read')),
+    ...(result.spill_files ? [element('span', '', number(result.spill_bytes / 1024) + ' KiB spilled · ' + plural(result.spill_files, 'file'))] : [])
   );
   drawGrid();
   drawPlan();
@@ -759,6 +773,7 @@ function drawPlan() {
     ['Estimated cost', number(result.estimated_cost)], ['Rows scanned', measured(result.scanned_rows)],
     ['Page reads', measured(result.page_reads)], [explain ? 'Planning' : 'Elapsed', micros(result.elapsed_ms * 1000)]
   ]));
+  if (result.spill_files) pane.append(metrics([['Spill files', number(result.spill_files)], ['Bytes written',number(result.spill_bytes)]]));
   const grid = element('table');
   const body = grid.createTBody();
   if (result.operator) {
@@ -1206,7 +1221,7 @@ function updateControls() {
     const outside = button.dataset.tx === 'begin' || button.dataset.tx === 'checkpoint';
     button.disabled = running || !(outside ? idle : active);
   }
-  $('flush').disabled = running || !idle;
+  $('compact').disabled = $('flush').disabled = running || !idle;
 }
 async function readWal() {
   const version = ++walVersion;
@@ -1369,6 +1384,11 @@ async function poll() {
   finally { polling = false; }
 }
 $('flush').onclick = () => transact('checkpoint');
+$('compact').onclick = () => {
+  if (running || $('flush').disabled) return;
+  newDoc('VACUUM;');
+  run();
+};
 
 async function benchmark() {
   if ($('benchmark-run').disabled) return;

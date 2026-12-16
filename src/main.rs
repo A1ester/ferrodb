@@ -16,6 +16,7 @@ Usage: ferrodb [--cli] [--db FILE] [--cache PAGES] [--order N] [--port PORT] [--
   --upgrade-v1 FILE  Copy a closed v1 database to FILE.v2.db and exit
   --cli          Start the terminal shell instead of Studio
   --db FILE      Database path (default: ferrodb.db beside this executable)
+  --work-mem BYTES  Workspace per blocking operator (default: 8388608)
   --cache PAGES  Buffer pool capacity, 1..65536 (default: 64)
   --order N      Maximum children for new B+ trees, 4..128 (default: 6)
   --port PORT    First loopback port to try (default: 8080)
@@ -27,6 +28,7 @@ struct Options {
     cli: bool,
     browser: bool,
     capacity: usize,
+    work_mem: usize,
     order: usize,
     port: u16,
 }
@@ -37,6 +39,7 @@ fn options() -> Result<Option<Options>> {
         cli: false,
         browser: true,
         capacity: DEFAULT_CAPACITY,
+        work_mem: 8 * 1024 * 1024,
         order: 6,
         port: 8080,
     };
@@ -64,6 +67,12 @@ fn options() -> Result<Option<Options>> {
                     .context("invalid order")?
             }
             "--port" => opt.port = value()?.to_string_lossy().parse().context("invalid port")?,
+            "--work-mem" => {
+                opt.work_mem = value()?
+                    .to_string_lossy()
+                    .parse()
+                    .context("invalid work memory")?
+            }
             "--cache" => {
                 opt.capacity = value()?
                     .to_string_lossy()
@@ -95,6 +104,7 @@ async fn bind(port: u16) -> Result<TcpListener> {
 async fn main() -> Result<()> {
     let Some(opt) = options()? else { return Ok(()) };
     let mut db = Database::open(&opt.path, opt.capacity, opt.order)?;
+    db.set_work_mem(opt.work_mem)?;
     if opt.cli {
         cli::run(&mut db)?;
         return db.checkpoint();
