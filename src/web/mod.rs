@@ -16,6 +16,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -32,6 +33,7 @@ struct App {
     clients: Arc<Mutex<Clients>>,
     order: usize,
     bench: Arc<Semaphore>,
+    pg: Option<(u16, Arc<AtomicUsize>)>,
 }
 
 //The registry only protects entry lookup. SQL and inspection hold a single
@@ -76,6 +78,14 @@ fn conflict(message: &str) -> ApiError {
 }
 
 impl App {
+    fn pg_info(&self) -> Value {
+        self.pg.as_ref().map_or(Value::Null, |(port, n)| {
+            json!({
+                "host":"127.0.0.1","port":port,"clients":n.load(Ordering::Relaxed)
+            })
+        })
+    }
+
     fn client(&self, id: Option<HeaderValue>) -> Result<Arc<Mutex<Client>>, ApiError> {
         let mut registry = self
             .clients
@@ -143,6 +153,7 @@ impl App {
         body["owned"] = json!(session.in_transaction());
         body["tx_id"] = json!(session.tx_id());
         body["snapshot"] = json!(session.snapshot());
+        body["pgwire"] = self.pg_info();
         body["mvcc"] = self.engine.status();
         Ok(body)
     }
@@ -285,6 +296,11 @@ pub fn router(db: Arc<Mutex<Database>>, order: usize) -> Router {
 }
 
 pub fn router_with_engine(engine: Engine, order: usize) -> Router {
+    studio(engine, order, None)
+}
+
+/// Report only listener metadata. The owner controls socket lifetime.
+pub fn studio(engine: Engine, order: usize, pg: Option<&crate::pgwire::Server>) -> Router {
     let path = engine
         .database()
         .lock()
@@ -328,17 +344,19 @@ pub fn router_with_engine(engine: Engine, order: usize) -> Router {
             clients: Arc::new(Mutex::new(HashMap::new())),
             order,
             bench: Arc::new(Semaphore::new(1)),
+            pg: pg.map(|s| (s.port(), s.counter())),
         })
 }
 
 async fn status(State(app): State<App>, headers: HeaderMap) -> ApiResult {
+    let pg = app.pg_info();
     let order = app.order;
     let path = app.path.clone();
     app.access(headers, Access::Inspect, move |db| {
         Ok(json!({
             "path":path.to_string_lossy(), "display_path": display_path(&path),
             "size":u64::from(db.pool.header().pages)*PAGE_SIZE as u64,
-            "order":order,"work_mem":db.work_mem(),"tables":db.schema()
+            "pgwire":pg,"order":order,"work_mem":db.work_mem(),"tables":db.schema()
         }))
     })
     .await

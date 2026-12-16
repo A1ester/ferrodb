@@ -833,3 +833,32 @@ async fn constraints_and_vacuum_through_the_sql_endpoint() -> Result<()> {
     assert_eq!(data["rows"], json!([[2, 6]]));
     Ok(())
 }
+
+#[tokio::test]
+async fn studio_only_advertises_the_bound_loopback_endpoint() -> Result<()> {
+    let (_dir, standalone) = app()?;
+    assert!(ok(&standalone, "/api/status", None).await?["pgwire"].is_null());
+    let dir = tempfile::tempdir()?;
+    let db = Database::open(dir.path().join("shared.db"), 4, 8)?;
+    let engine = ferrodb::sql::Engine::new(Arc::new(Mutex::new(db)));
+    let pg = ferrodb::pgwire::listen(engine.clone(), 0)?;
+    let studio = web::studio(engine.clone(), 8, Some(&pg));
+    assert!(pg.port() > 0);
+    for route in ["/api/status", "/api/wal"] {
+        let body = ok(&studio, route, None).await?;
+        assert_eq!(
+            body["pgwire"],
+            json!({"host":"127.0.0.1","port":pg.port(),"clients":0})
+        );
+    }
+    let mut client = engine.session()?;
+    client.execute("BEGIN")?;
+    client.execute("CREATE TABLE outside(id INT PRIMARY KEY)")?;
+    assert_eq!(ok(&studio, "/api/status", None).await?["tables"], json!([]));
+    client.execute("COMMIT")?;
+    assert_eq!(
+        ok(&studio, "/api/status", None).await?["tables"][0]["name"],
+        "outside"
+    );
+    Ok(())
+}

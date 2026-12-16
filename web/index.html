@@ -175,6 +175,13 @@
           </div>
           <div class="scroll">
             <div id="wal-summary"></div>
+            <div class="row log-label" id="pg-panel">
+              <span class="caps">PostgreSQL</span>
+              <code id="pg-endpoint"></code>
+              <span class="muted" id="pg-clients"></span>
+              <span class="push"></span>
+              <button id="pg-copy" hidden>Copy psql command</button>
+            </div>
             <section id="snapshot-panel">
               <div class="row log-label"><span class="caps">Snapshot isolation</span><span id="active-snapshots" class="muted"></span></div>
               <div class="row" id="probe-tools">

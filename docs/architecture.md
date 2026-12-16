@@ -3,7 +3,7 @@
 Each table has a clustered primary B+ tree and zero or more secondary B+ trees. A primary leaf stores a complete typed row or an overflow pointer. A secondary leaf stores a sortable tuple ending in the primary key. The SQL executor follows this suffix back to the clustered tree.
 
 ```text
-CLI / local HTTP studio
+CLI / local HTTP studio / PostgreSQL v3
           |
        Database
           |
@@ -224,3 +224,13 @@ The default workspace target is 8 MiB per operator. [Row buffers](../src/sql/spi
 [Vacuum](../src/sql/vacuum.rs) checkpoints the base and pins a disk snapshot. It resets a private page layout, packs sorted primary records into leaves, balances the final split and builds parent levels from subtree minima. [Secondary construction](../src/btree/bulk.rs) follows the prior ordered leaf chain, fetches each primary row and regenerates sorted tuples, including overflow suffixes. A fresh catalog records all new roots. The result has no FREE chain.
 
 Shortening a file requires a committed WAL image for every surviving non-header page. Replay validates that coverage before rewriting or truncating the base file. It syncs the shortened data, publishes the new header and only then recycles the log. A crash between truncation and header replacement replays from the old header and full WAL. Existing readers keep their pinned generation. Stale writers must restart after the physical layout changes.
+
+## PostgreSQL v3 on loopback
+
+The [listener](../src/pgwire/mod.rs) binds exactly one requested IPv4 loopback port. The accept thread admits up to 64 worker connections. The listener is opt-in. The startup deadline is 10 seconds, the startup frame limit is 10,000 bytes and ordinary message bodies are limited to 16 MiB. SSL and GSS encryption requests receive a negative response. The server accepts UTF-8 clients without a password. The process owns one database, regardless of the user and database labels in StartupMessage.
+
+Each socket owns a separate MVCC session. HTTP and TCP publish into the same registry. A disconnect drops its private transaction. The listener shuts sockets and joins workers before the process checkpoints the file. The Studio WAL panel polls the listener counter and refreshes idle schema views when another client publishes.
+
+The [message handler](../src/pgwire/query.rs) keeps prepared statements and bound portals per session. Parse locates positional markers outside literals, identifiers and comments. Bind validates formats, decodes typed parameters and quotes text before a single substitution pass. Describe reports result metadata without executing the statement. Execute can suspend a portal at a row boundary. The portal retains its materialized result until the client consumes or releases it. A connection can hold up to 256 statements and 64 portals with a combined 64 MiB budget for their SQL text and names. This limit excludes results. Sync ends an extended cycle. An extended error discards subsequent messages through Sync. ReadyForQuery reports idle (I), active (T) or failed (E). A failed explicit transaction requires a rollback or a transaction end before further queries.
+
+Metadata reflects the current snapshot through read-only virtual relations. Use `information_schema.tables`, `information_schema.columns` and `information_schema.schemata` for the public schema. The [catalog adapter](../src/pgwire/metadata/catalog.rs) exposes a subset of pg_class, pg_attribute, pg_type, pg_namespace, pg_index, pg_indexes, pg_tables, pg_am and pg_database. Synthetic object identifiers are local to a schema snapshot. INT, FLOAT and TEXT map to int8, float8 and text. The PostgreSQL version string selects client protocol conventions. SQL syntax, storage and visibility follow FerroDB. psql 14.2 supports `\dt` here. For a table definition query `information_schema.columns` ordered by `ordinal_position`. The full `\d name` sequence requires additional PostgreSQL-specific casts and catalogs. Parameter and projection types are inferred for native scalars and common field expressions. Supply explicit parameter OIDs when preparing more complex expressions.

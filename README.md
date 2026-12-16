@@ -1,8 +1,10 @@
 # FerroDB
 
-FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. The same executor powers all three interfaces.
+FerroDB is an embedded relational database written in Rust. Run it inside an application, open a terminal shell, or start the offline SQL workbench. An optional PostgreSQL v3 listener shares the executor and snapshots with Studio.
 
-**v0.5.0** adds scalar expressions and subqueries, CTEs, constraints and ALTER TABLE. Large sorts, joins and groups can spill to disk. `VACUUM` repacks live rows and secondary indexes into a shorter file.
+**v0.6.0** adds a loopback PostgreSQL wire listener. Connect a local client, query the active schema and watch its transaction alongside Studio in **Transactions / WAL**.
+
+**v0.5.0** introduced scalar expressions and subqueries, CTEs, constraints and ALTER TABLE. Large sorts, joins and groups can spill to disk. `VACUUM` repacks live rows and secondary indexes into a shorter file.
 
 **v0.4.0** introduced snapshot isolation. Studio sessions A and B can query different committed versions of the same primary and secondary trees. In **Transactions / WAL**, watch active views, the oldest snapshot, retained intervals and write conflicts. A changed row has one winning writer. A losing transaction must restart from BEGIN.
 
@@ -115,8 +117,35 @@ End SQL with a semicolon. Piped input stops at the first error with a nonzero st
 | `--work-mem BYTES` | 8388608 | Workspace target per blocking operator, in bytes |
 | `--cache N` | 64 | Allocate 1–65,536 cache frames |
 | `--order N` | 6 | Set the maximum child count for new trees, from 4 to 128 |
+| `--pg-port PORT` | off | Serve PostgreSQL v3 on this exact loopback port. Zero selects a free port |
 | `--port PORT` | 8080 | Select the first loopback port to try. Zero asks the OS to choose |
 | `--no-browser` | off | Start Studio without opening a browser |
+
+### Connecting a local SQL client
+
+Start the server in one terminal and connect from another. Replace the executable path as needed on Windows.
+
+```sh
+./target/release/ferrodb --db inventory.db --pg-port 5433 --no-browser
+psql -X -h 127.0.0.1 -p 5433 -U local -d ferrodb
+```
+
+```python
+import psycopg2
+
+conn = psycopg2.connect(host="127.0.0.1", port=5433, dbname="ferrodb", user="local")
+try:
+    with conn, conn.cursor() as cursor:
+        cursor.execute("SELECT column_name, data_type FROM information_schema.columns "
+                       "WHERE table_name = %s ORDER BY ordinal_position", ("stock",))
+        print(cursor.fetchall())
+finally:
+    conn.close()
+```
+
+Use only on a trusted computer. Every local client that can reach this port can read and change the opened file. Startup names label a connection to the same file. There is no password challenge or TLS. The service stays disabled unless requested. Studio shows the actual port and live client count and can copy a psql command. The listener cannot be combined with `--cli`.
+
+The wire subset supports simple queries, prepared statements with positional parameters, text and basic binary values, and transaction status. Use FerroDB SQL and the supported metadata views described in [architecture](docs/architecture.md). PostgreSQL extensions, full catalog introspection, COPY and asynchronous cancellation are outside this subset.
 
 ### Embed the engine
 
@@ -204,7 +233,9 @@ Comparisons with NULL return Unknown, including `NULL = NULL`. WHERE, HAVING and
 ```mermaid
 flowchart TD
     Studio[Embedded web assets] --> HTTP[Axum on loopback]
-    HTTP --> DB[Database]
+    HTTP --> Engine[MVCC sessions]
+    PG[PostgreSQL v3 on loopback] --> Engine
+    Engine --> DB[Database]
     CLI[Terminal shell] --> DB
     API[Rust caller] --> DB
     DB --> SQL[Lexer / Parser / Planner / Executor]
@@ -254,7 +285,7 @@ cargo test --locked
 cargo run --release --locked --example benchmark
 ```
 
-The tests compare indexed queries with sequential scans and hash joins with nested loops. They cover NULL truth tables, empty groups, v0.2 catalog reads, index rebalancing and process exit before checkpoint, foreign WALs, partial writes, CRC failures, rollback I/O faults, early scan termination, ordered and shuffled inserts, tree balancing, query planning, CLI scripts and HTTP routes. The HTTP suite sends requests directly to the router without opening a port. A separate test briefly binds two loopback listeners to verify port fallback.
+The tests compare indexed queries with sequential scans and hash joins with nested loops. They cover NULL truth tables, empty groups, v0.2 catalog reads, index rebalancing and process exit before checkpoint, foreign WALs, partial writes, CRC failures, rollback I/O faults, early scan termination, ordered and shuffled inserts, tree balancing, query planning, CLI scripts and HTTP routes. The HTTP suite sends requests directly to the router without opening a port. Protocol tests bind ephemeral loopback ports for real TCP sessions, malformed frames, visibility, rollback and restart. Run `python -B tools/pg_client.py` with psycopg2 installed for the separate driver and SQLite comparison. Pass `--psql /path/to/psql` to include a psql table listing.
 
 ## License
 

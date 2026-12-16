@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{bail, Context, Result};
-use ferrodb::{cli, sql::Database, storage::DEFAULT_CAPACITY, web};
+use ferrodb::{
+    cli, pgwire,
+    sql::{Database, Engine},
+    storage::DEFAULT_CAPACITY,
+    web,
+};
 use std::env;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
@@ -12,13 +17,14 @@ use tokio::net::TcpListener;
 const HELP: &str = "\
 FerroDB — embedded SQL database and local Studio
 
-Usage: ferrodb [--cli] [--db FILE] [--cache PAGES] [--order N] [--port PORT] [--no-browser]
+Usage: ferrodb [--cli] [--db FILE] [--cache PAGES] [--order N] [--port PORT] [--pg-port PORT] [--no-browser]
   --upgrade-v1 FILE  Copy a closed v1 database to FILE.v2.db and exit
   --cli          Start the terminal shell instead of Studio
   --db FILE      Database path (default: ferrodb.db beside this executable)
   --work-mem BYTES  Workspace per blocking operator (default: 8388608)
   --cache PAGES  Buffer pool capacity, 1..65536 (default: 64)
   --order N      Maximum children for new B+ trees, 4..128 (default: 6)
+  --pg-port PORT Enable trusted loopback PostgreSQL connections (0 for an unused port)
   --port PORT    First loopback port to try (default: 8080)
   --no-browser   Print the Studio URL without opening a browser
   --help         Show these options";
@@ -31,6 +37,7 @@ struct Options {
     work_mem: usize,
     order: usize,
     port: u16,
+    pg_port: Option<u16>,
 }
 
 fn options() -> Result<Option<Options>> {
@@ -42,6 +49,7 @@ fn options() -> Result<Option<Options>> {
         work_mem: 8 * 1024 * 1024,
         order: 6,
         port: 8080,
+        pg_port: None,
     };
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -66,6 +74,14 @@ fn options() -> Result<Option<Options>> {
                     .parse()
                     .context("invalid order")?
             }
+            "--pg-port" => {
+                opt.pg_port = Some(
+                    value()?
+                        .to_string_lossy()
+                        .parse()
+                        .context("invalid PostgreSQL port")?,
+                )
+            }
             "--port" => opt.port = value()?.to_string_lossy().parse().context("invalid port")?,
             "--work-mem" => {
                 opt.work_mem = value()?
@@ -85,6 +101,9 @@ fn options() -> Result<Option<Options>> {
             }
             _ => bail!("unknown argument {flag}\n{HELP}"),
         }
+    }
+    if opt.cli && opt.pg_port.is_some() {
+        bail!("--pg-port requires server mode. Omit --cli to serve connections.")
     }
     Ok(Some(opt))
 }
@@ -111,13 +130,27 @@ async fn main() -> Result<()> {
     }
 
     let db = Arc::new(Mutex::new(db));
-    let app = web::router(db.clone(), opt.order);
+    let engine = Engine::new(db);
+    let pg = opt
+        .pg_port
+        .map(|port| {
+            pgwire::listen(engine.clone(), port)
+                .with_context(|| format!("cannot listen on PostgreSQL port {port}"))
+        })
+        .transpose()?;
+    let app = web::studio(engine.clone(), opt.order, pg.as_ref());
     let listener = bind(opt.port).await?;
     let url = format!("http://{}/", listener.local_addr()?);
     println!(
         "FerroDB Studio  {url}\nDatabase: {}\nPress Ctrl+C to checkpoint and exit.",
         opt.path.display()
     );
+    if let Some(server) = &pg {
+        println!(
+            "PostgreSQL v3  127.0.0.1:{} (trusted local clients, plain TCP)",
+            server.port()
+        );
+    }
     if opt.browser {
         let _open = tokio::task::spawn_blocking(move || {
             if let Err(err) = webbrowser::open(&url) {
@@ -132,14 +165,8 @@ async fn main() -> Result<()> {
             }
         })
         .await?;
-    let mut db = db
-        .lock()
-        .map_err(|_| anyhow::anyhow!("database unavailable"))?;
-    if db.in_transaction() {
-        db.execute("ROLLBACK")?;
-    }
-    db.checkpoint()?;
-    Ok(())
+    drop(pg);
+    engine.checkpoint()
 }
 
 #[cfg(test)]

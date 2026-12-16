@@ -712,6 +712,33 @@ impl Scope for Aliases<'_, '_, '_> {
 
 impl Database {
     pub(in crate::sql) fn extended(&mut self, cmd: Command) -> Result<QueryResult> {
+        self.extended_with(cmd, Vec::new())
+    }
+
+    pub(crate) fn virtual_select(
+        &mut self,
+        sql: &str,
+        views: Vec<crate::sql::VirtualRelation>,
+    ) -> Result<QueryResult> {
+        let tokens = crate::sql::lexer::lex(sql)?
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>();
+        let Statement::Extended(cmd) = parse(&tokens)? else {
+            bail!("expected SELECT");
+        };
+        ensure!(
+            !cmd.writes() && cmd.mode == SelectMode::Query,
+            "expected SELECT"
+        );
+        self.extended_with(*cmd, views)
+    }
+
+    fn extended_with(
+        &mut self,
+        cmd: Command,
+        views: Vec<crate::sql::VirtualRelation>,
+    ) -> Result<QueryResult> {
         let start = Instant::now();
         let visits = self.pool.page_visits();
         let mut rt = Runtime {
@@ -721,6 +748,20 @@ impl Database {
             ctes: vec![],
             plans: vec![],
         };
+        for view in views {
+            let mut rows = Rows::default();
+            for row in view.rows {
+                ensure!(row.len() == view.fields.len(), "invalid view row");
+                rows.push(row, rt.db.work_mem, &mut rt.stats)?;
+            }
+            rt.ctes.push((
+                view.name,
+                Data {
+                    names: view.fields,
+                    rows,
+                },
+            ));
+        }
         if let Some(changes) = cmd.mutation {
             rt.mutate(&cmd.query, changes)?;
             return Ok(rt.stats);

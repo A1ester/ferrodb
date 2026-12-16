@@ -512,6 +512,8 @@ footer { background: var(--panel); border-top: 1px solid var(--line); padding: 0
   body { min-height: 415px; overflow: auto }
   .side-footer { display: none }
 }
+#pg-panel { flex-wrap: wrap; gap: 8px }
+#pg-endpoint { font: inherit; font-variant-numeric: tabular-nums }
 @media (forced-colors:active) {
   #highlight { display: none }
   #sql { color: CanvasText; -webkit-text-fill-color: CanvasText }

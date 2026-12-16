@@ -1212,6 +1212,15 @@ $('probe-form').onsubmit = async event => {
 let wal, walVersion = 0;
 $('tx-indicator').onclick = () => tab('wal');
 $('wal-refresh').onclick = readWal;
+$('pg-copy').onclick = async () => {
+  const pg = wal?.pgwire;
+  if (!pg) return;
+  const command = 'psql -X -h 127.0.0.1 -p ' + pg.port + ' -U local -d ferrodb';
+  try {
+    await navigator.clipboard.writeText(command);
+    notify('psql command copied.');
+  } catch { notify(command); }
+};
 for (const control of all('[data-tx]')) control.onclick = () => transact(control.dataset.tx);
 function updateControls() {
   $('probe-go').disabled = running || !tables.length || wal?.state === 'faulted';
@@ -1232,12 +1241,14 @@ async function readWal() {
     states[peer].wal = other;
     const ended = wal?.state === 'active' && data.tx_id !== wal.tx_id;
     if (ended && wal.owned && !running) notify('The transaction ended outside the editor. Check its WAL events before writing.', true);
+    const changed = data.pgwire && data.mvcc?.current !== wal?.mvcc?.current;
     renderWal(data);
-    if (ended && !running && data.state === 'idle') {
+    if ((ended || changed) && !running && data.state === 'idle') {
       try { await status(); } catch (err) { notify(err.message, true); }
     }
   } catch (err) {
     if (version !== walVersion) return;
+    $('pg-panel').hidden = true;
     $('tx-state').textContent = 'Unavailable';
     $('tx-id').textContent = '';
     $('wal-summary').replaceChildren();
@@ -1294,6 +1305,11 @@ function renderWal(data) {
     ['WAL size', number(wal.wal_bytes) + ' B'], ['Transaction ID', wal.tx_id ?? '—']
   ]);
   $('wal-summary').replaceChildren(stats);
+  const pg = wal.pgwire;
+  $('pg-panel').hidden = false;
+  $('pg-endpoint').textContent = pg ? pg.host + ':' + pg.port : 'Disabled';
+  $('pg-clients').textContent = pg ? number(pg.clients) + (pg.clients === 1 ? ' client' : ' clients') + ' · Local trust' : 'Start with --pg-port 5433 to connect a local client';
+  $('pg-copy').hidden = !pg;
   $('snapshot-panel').hidden = !wal.mvcc;
   if (wal.mvcc) {
     const {current, oldest, active, retained_versions, conflicts} = wal.mvcc;

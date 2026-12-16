@@ -78,6 +78,13 @@ impl QueryResult {
     }
 }
 
+///Statement-local rows exposed only to read-only projection and filtering.
+pub(crate) struct VirtualRelation {
+    pub name: String,
+    pub fields: Vec<String>,
+    pub rows: Vec<Vec<Scalar>>,
+}
+
 pub struct Database {
     pub pool: BufferPool,
     catalog: Catalog,

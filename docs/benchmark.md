@@ -1,5 +1,18 @@
 # FerroDB benchmark
 
+## v0.6.0 local PostgreSQL clients
+
+Run `python -B tools/pg_client.py --rounds 18` after a locked release build. Under WSL supply the Linux executable with `--exe` and optionally a psql binary with `--psql`. The [harness](../tools/pg_client.py) starts one temporary Studio process with an ephemeral PostgreSQL port, tree order 64 and 64 frames. A single persistent local psycopg2 client uses simple queries with client-side parameter adaptation. It loads 10,000 two-column rows, checkpoints and tests one key and an ordered 100-row range. Each case discards 50 warm-ups and measures 500 requests by nearest-rank percentile. Each step advances the key by 37 with wraparound.
+
+| Host and client | One row P50 / P95 (µs) | 100 rows P50 / P95 (µs) |
+| --- | ---: | ---: |
+| Windows 11, psycopg2 2.9.12, libpq 18.3 | 420.100 / 583.500 | 629.800 / 801.200 |
+| Ubuntu 22.04 WSL, psycopg2 2.9.2, libpq 14.24 | 147.170 / 317.257 | 208.912 / 323.409 |
+
+Each row is one run on the Core 9 270H with Rust 1.99.0. Timing includes Python execute through fetchall, encoding, TCP, SQL execution and decoding. Equality checks, connection setup and restart checks are outside the timer. Both the client libraries and filesystem differ between runs. These single-client observations cannot isolate OS overhead, network throughput or multiuser scaling.
+
+In the same runs the driver matched 10,422 SQLite result rows across 472 ordered queries (seed 987654). The harness also checked a long HTTP snapshot against a PostgreSQL update, the live client count, a dropped writer and recovery after server termination. psql 14.2 on Ubuntu listed the table, queried its column types and read its own change before rollback. The separate Rust TCP tests exercise Extended Query and binary values.
+
 ## v0.5.0 external operators and compaction
 
 Windows 11 x86-64, Core 9 270H, Rust 1.99.0 release. Run `cargo run --release --locked --example spill`. The [comparison](../examples/spill.rs) uses 10,000 rows, 256 groups, a 256-row dimension, order 64 and 64 frames. Each case starts with a warm-up pair, then takes five paired measurements with alternating budget order. Times are medians for full `Database::execute` calls including result construction. Output equality is checked outside the timers.
